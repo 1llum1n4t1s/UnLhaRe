@@ -1,0 +1,3 @@
+# LHC の PPMII テキスト候補（revision 11）
+
+開発版LHCの明示的な`PortfolioPpmTrial` / CLI `portfolio-ppm-trial`はarchive revision 11を作る。revision 10の4候補の後に、`src/lhc/ppm.rs`のPPMII（LZMA SDK Ppmd7の手順に従う独自safe Rust実装）で完全frame `LPM1BLK`を作り、厳密に短い場合だけ採用する。modelは8B cellの添字arena（1 unit 16B）で、PPMdと同じく単一状態をcontextへ同居させる。上限40MiBに達するとmodelを初期化し直す。復号の破損入力はrange decoderの選ぶsymbolを変えるだけで添字の不変条件に影響しないため、入力由来の異常はErrで返し、実装上の不変条件違反は境界検査のpanicを`catch_unwind`でErrへ変える。`read_frame`はLPM1BLKをrevision 11だけで受理する。encoderの最大次数は5（6よりmodelが約4割小さく復号が約3割速い）、復号はテキストblockでMDLの約2〜3倍遅い。契約は`UnLhaRe/tests/lhc_ppm_e2e.rs`と同moduleの単体試験、仕様は[形式仕様](../../UnLhaRe/LHC_FORMAT.md#archive-revision-11ppmii系テキスト候補を加えたblock単位完全frame選択実験候補)。
