@@ -16,6 +16,14 @@
 #define NP2         (NP * 2 - 1)
 /* ------------------------------------------------------------------------ */
 static unsigned int np;
+/*
+ * lh3 復号の現在ブロックの残り符号数。上流では decode_c_st0 の関数内 static だったため、
+ * 取消・不正入力で復号を途中終了すると残数が次の lh3 復号へ持ち越され、次の項目が
+ * ブロック先頭を読まずに前回の表で復号されていた。ファイルスコープへ移し、
+ * decode_start_st0 で毎回 0（= 次の呼出しでブロック先頭を読む）に戻す。
+ * 正常に最後まで復号した場合の値の推移は上流と同じ。
+ */
+static unsigned short st0_blocksize = 0;
 int             fixed[2][16] = {
     {3, 0x01, 0x04, 0x0c, 0x18, 0x30, 0},   /* old compatible */
     {2, 0x01, 0x01, 0x03, 0x06, 0x0D, 0x1F, 0x4E, 0}    /* 8K buf */
@@ -30,6 +38,8 @@ decode_start_st0( /*void*/ )
     init_getbits();
     init_code_cache();
     np = 1 << (LZHUFF3_DICBIT - 6);
+    /* 中断した前回の復号のブロック残数を持ち越さない。 */
+    st0_blocksize = 0;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -146,10 +156,9 @@ unsigned short
 decode_c_st0(/*void*/)
 {
     int             i, j;
-    static unsigned short blocksize = 0;
 
-    if (blocksize == 0) {   /* read block head */
-        blocksize = getbits(BUFBITS);   /* read block blocksize */
+    if (st0_blocksize == 0) {   /* read block head */
+        st0_blocksize = getbits(BUFBITS);   /* read block blocksize */
         read_tree_c();
         if (getbits(1)) {
             read_tree_p();
@@ -159,7 +168,7 @@ decode_c_st0(/*void*/)
         }
         make_table(NP, pt_len, 8, pt_table);
     }
-    blocksize--;
+    st0_blocksize--;
     j = c_table[peekbits(12)];
     if (j < N1)
         fillbuf(c_len[j]);

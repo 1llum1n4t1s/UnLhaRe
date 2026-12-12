@@ -41,7 +41,7 @@ if ($CertificateThumbprint -and $requestedThumbprint -notmatch '^[0-9A-F]{40}$')
 function Test-ReleaseSignature {
     param([Management.Automation.Signature]$Signature)
     return $Signature.Status -eq [Management.Automation.SignatureStatus]::Valid -and
-        $Signature.SignerCertificate.Subject -like "CN=$signerCommonName*" -and
+        (Test-SignerCommonName $Signature.SignerCertificate $signerCommonName) -and
         $null -ne $Signature.TimeStamperCertificate -and
         (!$requestedThumbprint -or
             (Get-NormalizedThumbprint $Signature.SignerCertificate.Thumbprint) -ceq $requestedThumbprint)

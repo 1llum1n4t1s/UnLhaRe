@@ -279,6 +279,41 @@ adjust_info(char *name, LzHeader *hdr)
 }
 
 /* ------------------------------------------------------------------------ */
+/*
+ * 展開名の先頭から、ドライブ指定（2 文字目が ':'）と先頭の区切りを、変化がなくなるまで除く。
+ * path は Lha_GetHeaderPath が返す UTF-8 文字列で、区切りは '/' に統一済み。
+ * UTF-8 のマルチバイト文字の後続バイトは 0x80 以上なので、p[1] == ':' はドライブ指定の形だけに一致する。
+ * UNC（"//server/share"）は先頭区切りの除去で相対名になる。
+ */
+static char *
+strip_member_root(char *path)
+{
+    char *p = path;
+    for (;;) {
+        char *before = p;
+        if (p[0] && p[1] == ':')
+            p += 2;
+        while (*p == '/' || *p == '\\')
+            p++;
+        if (p == before)
+            break;
+    }
+    return p;
+}
+
+/*
+ * e の葉検査で「ファイルとして書き込まれる項目」かを判定する。
+ * e ではディレクトリ・シンボリックリンク・-lhd- の項目を作成しないため、それ以外を通常ファイル
+ * として扱う（f 指定で種別不明の項目を通常ファイルとして展開する経路も含む）。
+ */
+static int
+is_regular_member_for_leaf_check(const LzHeader *hdr)
+{
+    return (hdr->unix_mode & UNIX_FILE_TYPEMASK) != UNIX_FILE_DIRECTORY &&
+           (hdr->unix_mode & UNIX_FILE_TYPEMASK) != UNIX_FILE_SYMLINK &&
+           memcmp(hdr->method, LZHDIRS_METHOD, 5) != 0;
+}
+
 static off_t
 extract_one(FILE *afp,  /* archive file */
             LzHeader *hdr, off_t data_start)
@@ -306,16 +341,50 @@ extract_one(FILE *afp,  /* archive file */
 
     if (!Lha_GetHeaderPath(hdr, member_path, sizeof(member_path)))
         fatal_error("File name is too long");
-    if (ignore_directory && strrchr(member_path, '/')) {
-        q = (char *) strrchr(member_path, '/') + 1;
+    /*
+     * get_header の strip_absolute_root は、Unicode 名拡張（0x44/0x45）とコードページ（0x46）を
+     * 適用する前の狭い名前に 1 回しか掛からない。実際に使う展開名からも、ドライブ指定と
+     * ルートを繰り返し除く（"/C:/x"、"X:C:/x"、Unicode 名の "C:/x" など）。
+     * 展開先オペランドがない場合に、これらが絶対パスとして書き込まれるのを防ぐ。
+     */
+    q = strip_member_root(member_path);
+    if (ignore_directory && strrchr(q, '/')) {
+        /* 階層を捨てた最後の成分にも "C:name" のようなドライブ指定を残さない。 */
+        q = strip_member_root((char *) strrchr(q, '/') + 1);
+        /*
+         * e（階層無視）では x 側の is_directory_traversal を通らないため、葉そのものを
+         * 検査する。
+         * - 葉が "." / ".." の通常ファイルは、展開先ディレクトリ自身・親への書込みや
+         *   日時・属性の復元になるため拒否する。e ではディレクトリ・シンボリックリンク・
+         *   -lhd- の項目は作成しないので対象外にする。
+         * - "..\x" のようなバックスラッシュ区切りの traversal の形の葉は、種別によらず
+         *   is_directory_traversal で拒否する（".." 単独もここで拒否される）。
+         * 拒否の扱いは x 側の既存の traversal 拒否（error + exit(1)。命令全体の中止）と同じ。
+         * 空の葉は従来どおり下の処理に任せる（通常ファイルなら項目ごとの失敗になる）。
+         */
+        if (is_directory_traversal(q) ||
+            (is_regular_member_for_leaf_check(hdr) &&
+             (strcmp(q, ".") == 0 || strcmp(q, "..") == 0))) {
+            error("Possible directory traversal hack attempt in %s", q);
+            exit(1);
+        }
     }
     else {
-        if (is_directory_traversal(q)) {
+        /*
+         * e で区切りを含まない名前は q がそのまま葉になる。".." は既存の
+         * is_directory_traversal が拒否するので、e の場合だけ "." の通常ファイルを上と同じ
+         * 扱いで拒否する。x（ignore_directory でない）の判定は従来どおり。
+         */
+        if (is_directory_traversal(q) ||
+            (ignore_directory && is_regular_member_for_leaf_check(hdr) &&
+             strcmp(q, ".") == 0)) {
             error("Possible directory traversal hack attempt in %s", q);
             exit(1);
         }
 
-        if (*q == '/') {
+        /* 先頭の区切りは strip_member_root で除いた。OS-9 の装置名除去は元の名前が
+           ルート付きだった場合だけ従来どおり行う。 */
+        if (member_path[0] == '/') {
             while (*q == '/') { q++; }
 
             /*
@@ -690,8 +759,15 @@ extract_one(FILE *afp,  /* archive file */
     else {
         if (force)              /* force extract */
             goto extract_regular;
-        else
+        else {
             error("Unknown file type: \"%s\". use `f' option to force extract.", name);
+            /*
+             * 何も展開していない項目で下の adjust_info へ進むと、同名の既存ファイルの
+             * 日時・属性を書庫の値で書き換えてしまう。他の読み飛ばし経路と同じく、
+             * 本文を読んでいない read_size（呼出し側が次ヘッダーへ seek する）で戻る。
+             */
+            return read_size;
+        }
     }
 
     if (!output_to_stdout && !verify_mode) {
@@ -707,6 +783,14 @@ extract_one(FILE *afp,  /* archive file */
 static int
 skip_to_nextpos(FILE *fp, off_t pos, off_t off, off_t read_size)
 {
+    /*
+     * 拡張 0x42 や level 1 の拡張長差引きで packed_size（off）が負になると、次位置が
+     * ヘッダー開始以前へ戻り、同じヘッダーを読み続けて終わらない。seek 失敗として扱い、
+     * 呼出し側の既存の fatal_error（Cannot seek to next header position）で打ち切る。
+     * 正常な書庫の packed_size は 0 以上なので結果は変わらない。
+     */
+    if (off < 0)
+        return -1;
     if (pos != -1) {
         if (fseeko(fp, pos + off, SEEK_SET) != 0) {
             return -1;
@@ -714,6 +798,9 @@ skip_to_nextpos(FILE *fp, off_t pos, off_t off, off_t read_size)
     }
     else {
         off_t i = off - read_size;
+        /* 負の残量で while (i--) が実質無限に回らないようにする（seek 不能の入力だけの経路）。 */
+        if (i < 0)
+            return -1;
         while (i--) {
             if (fgetc(fp) == EOF) {
                 return -1;

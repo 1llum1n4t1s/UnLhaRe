@@ -57,6 +57,12 @@ static void ShowFailure(const wchar_t* detail) {
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
+    // 以後の動的読み込み（展開エンジンの依存と、エンジン・システム DLL が実行時に読む DLL）の
+    // 検索先を System32 だけにする。SFX は利用者がダウンロードしたフォルダーなどで実行される
+    // ため、既定の検索順だとそのフォルダーに置かれた同名 DLL を読み得る（DLL 植え付け）。
+    // 失敗しても下の LoadLibraryExW が同じフラグを個別に指定するので、処理は続ける。
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
     wchar_t executable[MAX_PATH * 4]{};
     const DWORD executable_length = GetModuleFileNameW(
         nullptr, executable, static_cast<DWORD>(_countof(executable)));
@@ -119,7 +125,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     CloseHandle(dll_file);
     CloseHandle(source);
 
-    HMODULE library = LoadLibraryW(temporary_dll);
+    // 展開エンジンは完全パスで読み、その依存（kernel32・user32・gdi32・comdlg32・advapi32・
+    // shlwapi などのシステム DLL だけ。CRT は DLL へ静的リンク済み）は System32 からだけ解決する。
+    // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR は付けない。付けると利用者が書き込める %TEMP% が
+    // 依存の検索先になり、そこに置かれた同名のシステム DLL を読み得るため。
+    HMODULE library = LoadLibraryExW(temporary_dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     const auto unlha = library
         ? reinterpret_cast<UnlhaWProc>(GetProcAddress(library, "UnlhaW")) : nullptr;
     if (!unlha) {

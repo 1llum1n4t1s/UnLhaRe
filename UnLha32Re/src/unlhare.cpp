@@ -302,6 +302,44 @@ static bool IsInputLeadByte(const BYTE value) {
     return !g_unicode_mode.load() && IsDBCSLeadByteEx(ActiveCodePage(), value);
 }
 
+// 入力文字列（API の文字コード）の最後の「文字」がパス区切りか。
+// 基準ディレクトリ・展開先の判定は末尾が '/' '\\'（と ':'）かで行うが、CP932 では
+// 「表」(0x95 0x5C) のように 2 バイト文字の後続バイトが 0x5C になるため、末尾 1 バイトの
+// 比較だけでは区切りと誤認する。先頭から文字単位で走査して、最後の文字が 1 バイト文字の
+// 区切りであるときだけ真を返す。直前の 1 バイトからは境界が決まらないため後方走査はしない。
+// Unicode モード・W 入力の UTF-8 経路では IsInputLeadByte が常に偽になり、従来の
+// 末尾バイト比較と同じ結果になる（UTF-8 の継続バイトは 0x80 以上で '/' '\\' ':' と衝突しない）。
+static bool EndsWithInputPathSeparator(const std::string& value, const bool include_colon) {
+    char last = '\0';
+    bool last_is_single_byte = false;
+    for (size_t index = 0; index < value.size(); ++index) {
+        if (IsInputLeadByte(static_cast<BYTE>(value[index])) && index + 1 < value.size()) {
+            ++index;
+            last_is_single_byte = false;
+            continue;
+        }
+        last = value[index];
+        last_is_single_byte = true;
+    }
+    return last_is_single_byte &&
+        (last == '/' || last == '\\' || (include_colon && last == ':'));
+}
+
+// 入力文字列（API の文字コード）で最後の '/' '\\' の位置を返す（なければ npos）。
+// find_last_of("\\/") は CP932 の「表」(0x95 0x5C) の後続バイトを区切りと誤認し、
+// 名前を途中で分割して別の名前へ連結してしまう。先頭から文字単位で走査する。
+static size_t FindLastInputPathSeparator(const std::string& value) {
+    size_t found = std::string::npos;
+    for (size_t index = 0; index < value.size(); ++index) {
+        if (IsInputLeadByte(static_cast<BYTE>(value[index])) && index + 1 < value.size()) {
+            ++index;
+        } else if (value[index] == '/' || value[index] == '\\') {
+            found = index;
+        }
+    }
+    return found;
+}
+
 static UINT ConfiguredArchiveCodePage() {
     const UINT code_page = g_code_page.load();
     // 元 DLL の日本語版既定値 CP_THREAD_ACP は、書庫名の読み取りでは CP932 として働く。
@@ -584,10 +622,13 @@ extern "C" int Lha_BuildCompressionTemporaryName(char* output, const size_t capa
     return descriptor;
 }
 
-extern "C" int Lha_CommitCompressionArchive(const char* source, const char* destination) {
+// 完成した一時書庫 source_w で destination_w を置き換える（UTF-16 パス版の本体）。
+// UnlhaCompressMemW は ACP で表せない保存先を扱うため、C コア用の narrow 版
+// Lha_CommitCompressionArchive を通さず、この関数を直接使う。
+// 別ボリュームの場合に保存先フォルダーへ作る LHC*.tmp は g_compression_temporary_files に
+// 登録するだけなので、呼び出し側は CommandCompressionTemporaryFiles のスコープ内で呼ぶこと。
+static int CommitCompressionArchiveW(const std::wstring& source_w, const std::wstring& destination_w) {
     const DWORD previous_error = GetLastError();
-    const std::wstring source_w = FilePathToWide(source);
-    const std::wstring destination_w = FilePathToWide(destination);
     constexpr DWORD move_flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
     if (MoveFileExW(source_w.c_str(), destination_w.c_str(), move_flags)) {
         SetLastError(previous_error);
@@ -631,6 +672,10 @@ extern "C" int Lha_CommitCompressionArchive(const char* source, const char* dest
     errno = error == ERROR_ACCESS_DENIED ? EACCES : error == ERROR_DISK_FULL ? ENOSPC : EIO;
     SetLastError(error);
     return -1;
+}
+
+extern "C" int Lha_CommitCompressionArchive(const char* source, const char* destination) {
+    return CommitCompressionArchiveW(FilePathToWide(source), FilePathToWide(destination));
 }
 
 static char LowerCharacter(const char value) {
@@ -1642,6 +1687,71 @@ static std::wstring CoreExtractionPathToWide(const char* path) {
     return MultiByteStringToWide(value, CP_UTF8);
 }
 
+// InvokeEnumMemberCore が「展開先の外へ解決された」ことを呼び出し元へ伝える値。
+// 列挙コールバックの戻り値（TRUE/FALSE）と区別するため負値にする。
+static constexpr int kEnumRejectedUnsafeExtractionPath = -2;
+
+// C コアの exit（lha_exit）が、生存中の setjmp へ戻るか。g_lha_scoped_exit は後方で
+// 定義するため、判定はその後に定義する関数で行う。
+static bool LhaExitReturnsToGuard();
+
+// 展開先の基準ディレクトリを絶対パスで求める。CoreExtractionPathToWide と同じく
+// extract_directory + '/' の形から解決する。6958 付近で末尾の '/' が落とされるため、
+// "C:\" は "C:" として届く。裸の "C:" を解決するとドライブのカレントになり、ルートへの
+// 正常な展開を誤って拒否するので、必ず区切りを付けてから解決する。展開先の指定が
+// なければ、C コアは相対名のままカレントディレクトリへ書き込むため、カレントを基準にする。
+// 展開先が "\" や "/"（ドライブ直下）のときは末尾の区切りが落とされて空文字列になるが、
+// C コア（lhext.c の "%s/" 前置）と CoreExtractionPathToWide はこれを "/"＝カレントドライブの
+// ルートとして扱う。空文字列を「指定なし」と取り違えるとカレントを基準にしてしまい、
+// ルートへの正常な展開を全項目「展開先の外」と誤判定するため、NULL かどうかだけで分ける。
+static bool ResolveExtractionRoot(std::wstring& root) {
+    const std::wstring base = extract_directory
+        ? StringToWString(std::string(extract_directory) + '/') : std::wstring(L".\\");
+    wchar_t absolute[FILENAME_LENGTH * 4]{};
+    const DWORD length = GetFullPathNameW(base.c_str(), _countof(absolute), absolute, nullptr);
+    if (length == 0 || length >= _countof(absolute)) return false;
+    root = absolute;
+    return true;
+}
+
+// GetFullPathNameW で解決済みの展開名が、展開先の配下に収まるか。
+// e は階層を捨てて葉だけを使うため、葉が ".." や "." だと展開名が展開先の親や展開先
+// そのものへ解決される（x の階層は C コアの is_directory_traversal が拒否するが、e の葉は
+// 検査されない）。この状態で -m2（自動改名）が働くと "<既存名>.NNN" を展開先の外に作る。
+// 比較は大小文字を無視し、区切りの境界まで見る（"C:\out" と "C:\out2" を区別する）。
+// 展開先そのものへの解決は通常ファイルでは拒否するが、ディレクトリ項目（"./" など）は
+// 既存の展開先を作成済みとして扱うだけで書込みを伴わないため、従来どおり通す。
+static bool ExtractionPathStaysInDestination(const std::wstring& resolved, const bool directory_member) {
+    std::wstring root;
+    // 基準を解決できない場合は判定材料がないため、従来の動作を変えない。
+    if (!ResolveExtractionRoot(root)) return true;
+    while (!root.empty() && (root.back() == L'\\' || root.back() == L'/')) root.pop_back();
+    if (resolved.size() < root.size() ||
+        CompareStringOrdinal(resolved.c_str(), static_cast<int>(root.size()),
+                             root.c_str(), static_cast<int>(root.size()), TRUE) != CSTR_EQUAL) {
+        return false;
+    }
+    if (resolved.size() == root.size()) return directory_member;
+    const wchar_t boundary = resolved[root.size()];
+    if (boundary != L'\\' && boundary != L'/') return false;
+    for (size_t index = root.size() + 1; index < resolved.size(); ++index) {
+        if (resolved[index] != L'\\' && resolved[index] != L'/') return true;
+    }
+    // 区切りだけが続く場合は展開先そのもの。
+    return directory_member;
+}
+
+// 展開先の外へ解決された項目を、C コアの既存のパス安全検査（is_directory_traversal）と
+// 同じ形で拒否する: 診断を出し、exit(1) でコマンドを中止する（結果 -1、列挙通知なし）。
+// lha_exit は setjmp まで longjmp するため、このフレームと呼び出し元
+// （Lha_InvokeEnumMember）には破棄の必要なオブジェクトを置かない。ガードがない
+// 状態で lha_exit を呼ぶとプロセスごと終了するので、その場合は項目を飛ばすだけにする。
+static void RejectUnsafeExtractionPath(const char* name) {
+    if (!LhaExitReturnsToGuard()) return;
+    error(const_cast<char*>("Possible directory traversal hack attempt in %s"), name ? name : "");
+    lha_exit(1);
+}
+
 static int InvokeEnumMemberCore(LzHeader* header, char* additional_name,
                                 const size_t additional_name_size) {
     if (!g_memory_extracting && g_enum_command == UNLHA_EXTRACT_COMMAND) {
@@ -1673,6 +1783,14 @@ static int InvokeEnumMemberCore(LzHeader* header, char* additional_name,
         wchar_t absolute[FILENAME_LENGTH * 4]{};
         const DWORD length = GetFullPathNameW(path.c_str(), _countof(absolute), absolute, nullptr);
         if (length > 0 && length < _countof(absolute)) path = absolute;
+        // 書込みを伴う e/x だけ、解決した展開名が展開先の配下に収まるかを、ホストの
+        // コールバックが名前を書き換える前に確かめる。p/t も同じ分岐を通るが、本文を
+        // 出力領域・検査へ送るだけでファイルを作らないため、従来どおり拒否しない。
+        if (g_enum_command == UNLHA_EXTRACT_COMMAND && length > 0 && length < _countof(absolute) &&
+            !ExtractionPathStaysInDestination(
+                path, memcmp(header->method, LZHDIRS_METHOD, METHOD_TYPE_STORAGE) == 0)) {
+            return kEnumRejectedUnsafeExtractionPath;
+        }
         const std::string encoded = RegisterUnicodeExtractionPath(std::move(path));
         if (encoded.size() >= additional_name_size) return FALSE;
         strcpy_s(additional_name, additional_name_size, encoded.c_str());
@@ -1739,7 +1857,7 @@ static int InvokeEnumMemberCore(LzHeader* header, char* additional_name,
                 g_enum_additional_w = MultiByteStringToWide(info.szAddFileName, CallbackCodePage());
             }
         }
-        return selected;
+        return selected != FALSE ? TRUE : FALSE;  // 番兵値（負）と衝突しないよう正規化する
     }
     if (g_enum_text_mode == EnumTextMode::Wide &&
         g_enum_struct_size == sizeof(UNLHA_ENUM_MEMBER_INFOW)) {
@@ -1758,7 +1876,7 @@ static int InvokeEnumMemberCore(LzHeader* header, char* additional_name,
                             info.szFileName, info.szAddFileName);
             if (g_enum_additional_w_active) g_enum_additional_w = info.szAddFileName;
         }
-        return selected;
+        return selected != FALSE ? TRUE : FALSE;  // 番兵値（負）と衝突しないよう正規化する
     }
     if (g_enum_text_mode == EnumTextMode::Ansi &&
         g_enum_struct_size == sizeof(UNLHA_ENUM_MEMBER_INFO64A)) {
@@ -1779,7 +1897,7 @@ static int InvokeEnumMemberCore(LzHeader* header, char* additional_name,
                 g_enum_additional_w = MultiByteStringToWide(info.szAddFileName, CallbackCodePage());
             }
         }
-        return selected;
+        return selected != FALSE ? TRUE : FALSE;  // 番兵値（負）と衝突しないよう正規化する
     }
     if (g_enum_text_mode == EnumTextMode::Wide &&
         g_enum_struct_size == sizeof(UNLHA_ENUM_MEMBER_INFO64W)) {
@@ -1798,7 +1916,7 @@ static int InvokeEnumMemberCore(LzHeader* header, char* additional_name,
                             info.szFileName, info.szAddFileName);
             if (g_enum_additional_w_active) g_enum_additional_w = info.szAddFileName;
         }
-        return selected;
+        return selected != FALSE ? TRUE : FALSE;  // 番兵値（負）と衝突しないよう正規化する
     }
     return TRUE;
 }
@@ -1806,6 +1924,13 @@ static int InvokeEnumMemberCore(LzHeader* header, char* additional_name,
 extern "C" int Lha_InvokeEnumMember(LzHeader* header, char* additional_name,
                                       const size_t additional_name_size) {
     const int selected = InvokeEnumMemberCore(header, additional_name, additional_name_size);
+    if (selected == kEnumRejectedUnsafeExtractionPath) {
+        // コマンドのガード内なら戻らない（コマンド全体を中止する）。ガードがなければ
+        // 項目を選択しなかった扱いにして、展開先の外へは書き込まない。
+        // ここまでに破棄が必要な C++ オブジェクトを構築しないこと（longjmp で飛ばされる）。
+        RejectUnsafeExtractionPath(additional_name);
+        return FALSE;
+    }
     if (!header || g_enum_command != UNLHA_LIST_COMMAND ||
         !g_command_update_policy.new_only) return selected;
     if (!selected) {
@@ -2956,6 +3081,11 @@ jmp_buf g_lha_exit_jmp_buf;
 int g_lha_exit_jmp_enabled = 0;
 static thread_local jmp_buf* g_lha_scoped_exit = nullptr;
 
+// lha_exit_handler と同じ優先順で、exit が生存中の setjmp へ戻るかを返す。
+static bool LhaExitReturnsToGuard() {
+    return g_lha_scoped_exit != nullptr || g_lha_exit_jmp_enabled != 0;
+}
+
 std::wstring g_last_error;
 
 extern "C" {
@@ -3126,10 +3256,27 @@ static bool ReadUnLhaReSfxFooter(FILE* file, UnLhaReSfxFooter* result) {
     return valid;
 }
 
+// ファイル内容の先頭 2 バイトが "MZ" か。読み取り位置は呼び出し前へ戻す。
+// sfx_hint は拡張子（.exe/.com/.x）だけでも真になるため、内容の判定には使わない。
+static bool FileStartsWithMz(FILE* file) {
+    if (!file) return false;
+    const __int64 original_position = _ftelli64(file);
+    unsigned char signature[2]{};
+    const bool read = _fseeki64(file, 0, SEEK_SET) == 0 &&
+        fread(signature, 1, sizeof(signature), file) == sizeof(signature);
+    _fseeki64(file, original_position >= 0 ? original_position : 0, SEEK_SET);
+    return read && signature[0] == 'M' && signature[1] == 'Z';
+}
+
 static int DetectSfxType(FILE* file, const bool sfx_hint) {
     if (!file) return SFX_NOT;
     UnLhaReSfxFooter footer{};
-    if (ReadUnLhaReSfxFooter(file, &footer) && footer.flavor != SFX_NOT) {
+    // 独自 SFX のフッターは、ファイルが実行形式（MZ 先頭）のときだけ信用する。
+    // 正規の UnLhaRe SFX は必ずローダー（PE）から始まる。末尾にフッターを付けただけの
+    // 非実行形式を SFX と判定すると、OpenArchive は seek_lha_header で途中のヘッダーから
+    // 列挙し、x/e（WidePathIsSfx は拡張子か MZ 先頭で判定）は先頭から読むため、
+    // 同じ書庫に対して列挙と展開のメンバー集合が食い違う。
+    if (FileStartsWithMz(file) && ReadUnLhaReSfxFooter(file, &footer) && footer.flavor != SFX_NOT) {
         return static_cast<int>(footer.flavor);
     }
 
@@ -3302,7 +3449,15 @@ static bool ValidateRawHeaderCrc(FILE* file, const __int64 header_start,
         return false;
     }
 
-    std::vector<unsigned char> raw(header_size);
+    // ヘッダー長は上で 16MB に制限済みだが、確保失敗は CheckArchive 系（例外の捕捉が
+    // ない公開 API）からも到達する。ここで捕捉し、検証できないヘッダーとして扱う。
+    std::vector<unsigned char> raw;
+    try {
+        raw.resize(header_size);
+    } catch (const std::bad_alloc&) {
+        _fseeki64(file, data_start, SEEK_SET);
+        return false;
+    }
     if (_fseeki64(file, header_start, SEEK_SET) != 0 ||
         fread(raw.data(), 1, raw.size(), file) != raw.size()) {
         _fseeki64(file, data_start, SEEK_SET);
@@ -3376,7 +3531,13 @@ static bool ReadCompatibleCommandHeader(FILE* file, LzHeader& header,
     const __int64 header_start = _ftelli64(file);
     const int previous_error = error_occurred;
     const size_t previous_output = g_capture_buffer_written;
-    const bool parsed_header = get_header(file, &header) != FALSE;
+    // コマンド実行中（g_lha_exit_jmp_enabled）は、C コアの exit を従来どおりコマンド全体の
+    // ガードへ戻し、エラーコードの互換性を保つ。ガードの外（UnlhaCore がガードを外した後の
+    // ReadCommandOutputArchive の再走査など）では、書庫由来の不正ヘッダーで get_header が
+    // exit するとホストプロセスごと終了するため、局所ガードで解析失敗として扱う。
+    const bool parsed_header = (g_lha_exit_jmp_enabled || g_lha_scoped_exit)
+        ? get_header(file, &header) != FALSE
+        : ReadArchiveHeaderGuarded(file, header);
     // 下の探索・状態確認の seek で消える前に、ヘッダー読み取りの末尾不足を保持する。
     const bool truncated_header = !parsed_header && feof(file) != 0;
     const auto discard_parser_warning = [&]() {
@@ -3679,7 +3840,7 @@ static bool HasWildcard(const std::string& path) {
 }
 
 static void SplitPath(const std::string& fullPath, std::string& dir, std::string& pattern) {
-    size_t lastSlash = fullPath.find_last_of("\\/");
+    const size_t lastSlash = FindLastInputPathSeparator(fullPath);
     if (lastSlash == std::string::npos) {
         dir = "";
         pattern = fullPath;
@@ -3977,7 +4138,7 @@ static void GlobCompressionPaths(const std::string& base, const std::string& pat
 static void AppendCompressionDirectory(const std::string& source, const std::string& prefix,
                                        std::vector<std::string>& selected) {
     std::string base = source;
-    if (base.back() != '/' && base.back() != '\\') base += '\\';
+    if (!EndsWithInputPathSeparator(base, false)) base += '\\';
     std::vector<std::string> entries;
     GlobSingle(base, "*", entries);
     for (const std::string& entry : entries) {
@@ -4015,7 +4176,7 @@ static void ExpandCompressionDirectories(std::vector<std::string>& inputs, const
                 AppendCompressionDirectory(source, prefix, selected);
                 continue;
             }
-            if (source.back() != '/' && source.back() != '\\') source += '\\';
+            if (!EndsWithInputPathSeparator(source, false)) source += '\\';
             std::vector<std::string> children;
             GlobRecursive(source, "*", children);
             for (const std::string& child : children) selected.push_back(child.substr(prefix.size()));
@@ -4077,7 +4238,7 @@ static bool ResolveRewriteDestination(const std::string& destination,
 
 static bool CreateRewriteOutput(const std::string& full_destination,
                                  std::string& temporary, FILE** output, const wchar_t* prefix = L"ulr") {
-    const size_t separator = full_destination.find_last_of("\\/");
+    const size_t separator = FindLastInputPathSeparator(full_destination);
     const std::wstring directory = separator == std::string::npos
         ? std::wstring(L".") : StringToWString(full_destination.substr(0, separator + 1));
     wchar_t temp_path[MAX_PATH + 1]{};
@@ -4117,17 +4278,14 @@ static void SetRewriteSearchProgressDirectory(const std::string& path) {
         Lha_SetProgressDestination("");
         return;
     }
-    char* slash = strrchr(full_path, '/');
-    char* backslash = strrchr(full_path, '\\');
-    char* separator = slash;
-    if (!separator || (backslash && backslash > separator)) separator = backslash;
-    if (separator) separator[1] = '\0';
+    const size_t separator = FindLastInputPathSeparator(full_path);
+    if (separator != std::string::npos) full_path[separator + 1] = '\0';
     else full_path[0] = '\0';
     Lha_SetProgressDestination(full_path);
 }
 
 static const char* RewriteInputLeafName(const std::string& path) {
-    const size_t separator = path.find_last_of("\\/");
+    const size_t separator = FindLastInputPathSeparator(path);
     return path.c_str() + (separator == std::string::npos ? 0 : separator + 1);
 }
 
@@ -4546,9 +4704,10 @@ static void InitializeCommentDialog(HWND dialog, CommentDialogContext& context) 
             // DialogBox の標準配置と同じく、領域の中心と書庫画面の中心を
             // 個別に整数化する。差分を先に割ると、奇数の余りを下側へ
             // 切り捨ててしまい、原版より 1px 上に配置される。
-            const int left = anchor_rect.left + (anchor_rect.right - anchor_rect.left) / 2 - width / 2;
-            const int top = anchor_rect.top + (anchor_rect.bottom - anchor_rect.top) / 2 - height / 2;
-            SetWindowPos(dialog, nullptr, left, top, 0, 0,
+            // 変数名は LHa エンジンのグローバル `left` を隠さない名前にする（C4459）。
+            const int dialog_left = anchor_rect.left + (anchor_rect.right - anchor_rect.left) / 2 - width / 2;
+            const int dialog_top = anchor_rect.top + (anchor_rect.bottom - anchor_rect.top) / 2 - height / 2;
+            SetWindowPos(dialog, nullptr, dialog_left, dialog_top, 0, 0,
                          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
@@ -4596,6 +4755,23 @@ static bool CommandMemberMatches(const LzHeader& header,
                                  const std::vector<std::string>& patterns,
                                  const std::vector<std::string>& exclusions);
 
+static bool WriteHeaderGuarded(FILE* output, LzHeader& header) {
+    // write_header の致命的エラー（ヘッダー長の超過など）を、呼び出し元の失敗として返す。
+    jmp_buf scope;
+    jmp_buf* const previous_scope = g_lha_scoped_exit;
+    g_lha_scoped_exit = &scope;
+#pragma warning(push)
+#pragma warning(disable: 4611)
+    if (setjmp(scope) != 0) {
+        g_lha_scoped_exit = previous_scope;
+        return false;
+    }
+    write_header(output, &header);
+#pragma warning(pop)
+    g_lha_scoped_exit = previous_scope;
+    return true;
+}
+
 static bool RewriteArchiveStream(FILE* input, FILE* output, const char command,
                                  const bool existing_join_target,
                                  const std::vector<std::string>& member_patterns,
@@ -4621,6 +4797,12 @@ static bool RewriteArchiveStream(FILE* input, FILE* output, const char command,
         const off_t data_start = ftello(input);
         const off_t raw_header_size = data_start - header_start;
         const off_t packed_size = header.packed_size;
+        // 負の packed_size（レベル 3 や 64bit 拡張由来の不正値）は、未選択項目の
+        // data_start + packed_size への seek でヘッダー開始以前へ戻り、同じ項目を読み続ける。
+        // CopyArchiveBytes も 0 バイト扱いで成功し、本文をヘッダーとして解釈してしまう。
+        // 以降の全経路（コピー・読み飛ばし・再生成）が同じ値を使うため、ここで一度だけ検査し、
+        // 他の失敗と同じく書き換えを中止する（一時出力は公開されない）。
+        if (data_start < 0 || packed_size < 0) return false;
         const bool notify_rewrite = command == 'n' || command == 'y' || command == 'j' ||
             (command == 'c' && comment != nullptr);
         if (notify_rewrite) {
@@ -4790,7 +4972,10 @@ static bool RewriteArchiveStream(FILE* input, FILE* output, const char command,
                 // DOS 時刻は整数の奇数秒を切り上げる。進捗用の元ヘッダーには変更を持ち越さない。
                 ++header.unix_last_modified_stamp;
             }
-            write_header(output, &header);
+            // 書庫由来の長い Unicode 名・ディレクトリで data[LZHEADER_STORAGE] を超える場合、
+            // write_header は致命的エラーで止まる。コマンド全体のガードへ longjmp すると
+            // 一時出力の削除やこの関数の後始末を飛ばすため、局所ガードで失敗として戻す。
+            if (!WriteHeaderGuarded(output, header)) return false;
             header.packed_size = packed_size;
             if (!CopyArchiveBytes(input, output, packed_size, notify_rewrite)) return false;
             changed = true;
@@ -4980,8 +5165,7 @@ static int ExecuteRewriteCommand(const char command,
             ok = append_archive(full_destination, true, {});
         }
         for (size_t index = 1; ok && index < operands.size(); ++index) {
-            const std::string leaf = operands[index].substr(
-                operands[index].find_last_of("\\/") + 1);
+            const std::string leaf = RewriteInputLeafName(operands[index]);
             bool excluded = false;
             for (const std::string& pattern : exclude_patterns) {
                 if (fnmatch(pattern.c_str(), leaf.c_str(), FNM_NOESCAPE | FNM_PERIOD) == 0) {
@@ -5116,7 +5300,7 @@ static void NormalizeAnsiSeparators(std::string& value) {
 }
 
 static bool CommandPathHasExtension(const std::string& path) {
-    const size_t separator = path.find_last_of("/\\");
+    const size_t separator = FindLastInputPathSeparator(path);
     const size_t extension = path.find_last_of('.');
     return extension != std::string::npos &&
            (separator == std::string::npos || extension > separator);
@@ -5584,7 +5768,7 @@ static bool ResolveCommandArchive(const std::string& requested,
     if (!file) return false;
     *file = nullptr;
     std::vector<std::string> candidates{requested};
-    const size_t separator = requested.find_last_of("/\\");
+    const size_t separator = FindLastInputPathSeparator(requested);
     const size_t extension = requested.find_last_of('.');
     if (extension == std::string::npos ||
         (separator != std::string::npos && extension < separator)) {
@@ -5624,6 +5808,10 @@ static bool ReadCommandOutputArchive(const std::string& requested,
                                      CommandOutputArchive& result) {
     FILE* file = nullptr;
     if (!ResolveCommandArchive(requested, result.path, &file)) return false;
+    // result.members は書庫の項目数だけ伸びる（件数の上限は設けない設計）。std::bad_alloc で
+    // 抜ける場合も FILE を閉じてから、公開 API 境界（UnlhaCore）の捕捉へ伝える。
+    // 本体の各 return は自身で fclose 済みなので、ここでは例外経路だけを扱う。
+    try {
     const __int64 file_size = _filelengthi64(_fileno(file));
     DWORD tail_error = ERROR_SUCCESS;
     if (check_foreign) HasForeignArchiveTail(file, file_size, tail_error);
@@ -5680,6 +5868,10 @@ static bool ReadCommandOutputArchive(const std::string& requested,
             fclose(file);
             return false;
         }
+    }
+    } catch (...) {
+        fclose(file);
+        throw;
     }
     fclose(file);
     return true;
@@ -6189,10 +6381,22 @@ static void ReadCommandExistingMembers(const std::string& requested) {
     if (!ResolveCommandArchive(requested, resolved, &file)) return;
     LzHeader header{};
     size_t position = 0;
-    while (get_header(file, &header)) {
-        g_command_existing_members.emplace(HeaderNameToWString(header, ConfiguredArchiveCodePage()),
-            CommandExistingMember{HeaderTimeToFileTime(header, MemberTimeKind::Write), header.original_size, position++});
-        if (header.packed_size < 0 || _fseeki64(file, header.packed_size, SEEK_CUR) != 0) break;
+    try {
+        // この事前走査はコマンド全体の longjmp ガード（g_lha_exit_jmp_enabled）の内側で動く。
+        // 素の get_header が書庫由来の不正ヘッダーで exit すると、コマンドのガードへ直接
+        // 戻ってしまい、下の fclose を飛ばして FILE を漏らす。同じ形の
+        // ExpandFreshenCommandInputs と同じく局所ガード付きで読み、失敗は走査の終了として扱う。
+        // 本処理（lha_execute）は同じ書庫を改めて読むため、エラーの報告はそちらに任せる。
+        while (ReadArchiveHeaderGuarded(file, header)) {
+            g_command_existing_members.emplace(HeaderNameToWString(header, ConfiguredArchiveCodePage()),
+                CommandExistingMember{HeaderTimeToFileTime(header, MemberTimeKind::Write), header.original_size, position++});
+            if (header.packed_size < 0 || _fseeki64(file, header.packed_size, SEEK_CUR) != 0) break;
+        }
+    } catch (...) {
+        // 項目数に上限がないため、集合への追加で std::bad_alloc が起こり得る。
+        // FILE を閉じてから、公開 API 境界（UnlhaCore）の捕捉まで伝える。
+        fclose(file);
+        throw;
     }
     fclose(file);
 }
@@ -6203,6 +6407,12 @@ static void ExpandFreshenCommandInputs(const std::string& requested, const std::
     FILE* archive = nullptr;
     std::string resolved;
     if (!ResolveCommandArchive(requested, resolved, &archive)) return;
+    // 書庫の項目数に比例して文字列・配列を確保するため、std::bad_alloc で抜けても
+    // FILE を閉じる。例外そのものは公開 API 境界（UnlhaCore）で捕捉する。
+    struct ArchiveCloser final {
+        FILE* file;
+        ~ArchiveCloser() { if (file) fclose(file); }
+    } archive_closer{archive};
     LzHeader header{};
     while (ReadArchiveHeaderGuarded(archive, header)) {
         if (CommandMemberMatches(header, patterns, exclusions)) {
@@ -6236,7 +6446,7 @@ static void ExpandFreshenCommandInputs(const std::string& requested, const std::
         }
         if (header.packed_size < 0 || _fseeki64(archive, header.packed_size, SEEK_CUR) != 0) break;
     }
-    fclose(archive);
+    // FILE は archive_closer が閉じる。
 }
 
 extern "C" {
@@ -6250,7 +6460,12 @@ static bool UseCommandRegistry(const std::vector<ParsedCommandArgument<String>>&
     bool use_registry = true;
     for (const auto& argument : arguments) {
         if (!argument.is_switch || argument.value.size() < 2 || argument.value[1] != '+') continue;
-        const std::string value(argument.value.begin() + 2, argument.value.end());
+        // W 版の引数も、従来どおり各文字の下位 8 ビットを char として解釈する。
+        // 暗黙の縮小変換（C4244）を明示の static_cast にしただけで、判定結果は変えない。
+        std::string value;
+        value.reserve(argument.value.size() - 2);
+        for (auto it = argument.value.begin() + 2; it != argument.value.end(); ++it)
+            value.push_back(static_cast<char>(*it));
         if (value.empty() || value == "+") use_registry = false;
         else if (value == "-") use_registry = true;
         else {
@@ -6372,7 +6587,97 @@ struct ScopedThreadPriority final {
 
 extern "C" {
 
+// コマンド実行が C コアと共有するグローバル状態を、関数からどう抜けても戻すためのスコープ。
+// 通常経路では UnlhaCoreImpl が従来どおり明示的に解除し（ReadCommandOutputArchive は
+// g_lha_exit_jmp_enabled == 0 を前提に局所ガード経路を選ぶため、解除をデストラクターへ
+// 移してはならない）、このデストラクターは解除済みの値を再設定するだけになる。
+// 例外（項目数に比例する std::bad_alloc など）で抜けた場合に限り、次を防ぐ。
+//  - g_capture_buffer が破棄済みの command_capture や呼び出し元の領域を指したまま残り、
+//    後続 API の C コア出力が解放済みメモリへ書き込む。
+//  - g_lha_exit_jmp_enabled が 1 のまま残り、後続の非コマンド API（ReadCompatibleCommandHeader
+//    はこのフラグで経路を選ぶ）の exit が、消えたフレームの jmp_buf へ longjmp する。
+//  - g_lha_scoped_exit が、例外で消えた局所ガードの jmp_buf を指したまま残る。
+//  - C コアが開いた FILE・一時ファイル（g_infp / g_outfp / temporary_fd）が残る。
+// 最初に構築し最後に破棄されるよう、UnlhaCoreImpl の先頭で宣言する。
+struct CommandGlobalStateGuard final {
+    const int exceptions_at_entry = std::uncaught_exceptions();
+    ~CommandGlobalStateGuard() {
+        const bool exceptional = std::uncaught_exceptions() > exceptions_at_entry;
+        // cleanup() の message() が書き込む前に、捕捉先を外しておく。
+        g_capture_buffer = nullptr;
+        g_capture_buffer_size = 0;
+        g_capture_buffer_written = 0;
+        if (exceptional) {
+            g_lha_scoped_exit = nullptr;
+            g_command_header_validation = false;
+            g_enum_command = 0;
+            if (g_lha_exit_jmp_enabled) {
+                // setjmp 区間（lha_execute など）の途中で例外が抜けた。exit 経路と同じく
+                // C コアの資源を片付ける。区間の外（6650 付近の lha_init_variable 前）では
+                // g_infp などが前回の値のままの可能性があるため、フラグが立つ場合だけ呼ぶ。
+                g_lha_exit_jmp_enabled = 0;
+                cleanup();
+            }
+        }
+        g_lha_exit_jmp_enabled = 0;
+    }
+};
+
+// UnlhaCoreImpl が setjmp 区間で開いた資源（基準ディレクトリへの移動、strdup した引数・
+// 展開先）を、例外で抜けた場合にも戻す。通常経路は従来どおり明示的に解放し、その直後に
+// Disarm() するため、二重解放や二重の復元は起きない。
+struct CommandExecutionResourceGuard final {
+    char*& compress_base_directory;
+    std::vector<char*>& original_argv;
+    const wchar_t* original_directory;
+    bool& dir_changed;
+    bool armed = true;
+    void Disarm() { armed = false; }
+    ~CommandExecutionResourceGuard() {
+        if (!armed) return;
+        if (dir_changed) SetCurrentDirectoryW(original_directory);
+        dir_changed = false;
+        if (extract_directory) {
+            free(extract_directory);
+            extract_directory = nullptr;
+        }
+        free(compress_base_directory);
+        compress_base_directory = nullptr;
+        for (char* arg : original_argv) free(arg);
+        original_argv.clear();
+    }
+};
+
+// 本体は C++ リンケージにする。外側の extern "C" ブロックのままだと、/EHsc は
+// 「extern "C" 関数は例外を投げない」と仮定し、最適化ありのビルドで下の catch を
+// 到達不能として削除し得る。前方宣言と定義の両方を extern "C++" で囲む。
+extern "C++" {
+static int UnlhaCoreImpl(HWND _hwnd, LPCSTR _szCmdLine, LPSTR _szOutput, DWORD _dwSize);
+}
+
+// コマンド API 共通の入口（Unlha / UnlhaW / CompressMem 系の 3 か所から呼ばれる）。
+// 書庫の項目数に比例して確保する処理（既存項目の集合・一覧用の項目配列など）は件数の
+// 上限を設けないため、std::bad_alloc があり得る。extern "C" の WINAPI 境界を越えると
+// ホストプロセスが異常終了するので、ここで捕捉して確保失敗のエラーとして返す。
+// setjmp を含む本体とは別関数にして、try と setjmp を同じフレームに置かない。
+// 状態の復元は本体内の CommandGlobalStateGuard などが巻き戻し時に済ませている。
 static int UnlhaCore(HWND _hwnd, LPCSTR _szCmdLine, LPSTR _szOutput, DWORD _dwSize) {
+    try {
+        return UnlhaCoreImpl(_hwnd, _szCmdLine, _szOutput, _dwSize);
+    } catch (const std::bad_alloc&) {
+        // ヒープ確保の失敗として ERROR_MORE_HEAP_MEMORY を返す（OpenArchive の確保失敗と同じ値。
+        // 出力領域を確保できない既存の失敗は ERROR_ENOUGH_MEMORY のまま変えない）。
+        // UnlhaWCore の出力領域確保失敗と同じく、g_last_error_code にも結果を残す。
+        const int result = FinishCommandFailure(ERROR_MORE_HEAP_MEMORY, ERROR_NOT_ENOUGH_MEMORY,
+                                                ERROR_NOT_ENOUGH_MEMORY);
+        g_last_error_code = ERROR_MORE_HEAP_MEMORY;
+        return result;
+    }
+}
+
+extern "C++" {
+static int UnlhaCoreImpl(HWND _hwnd, LPCSTR _szCmdLine, LPSTR _szOutput, DWORD _dwSize) {
+    const CommandGlobalStateGuard global_state_guard;
     if (!_szCmdLine) return -1;
     const ScopedThreadPriority thread_priority;
     const CommandOutputTerminator<char> output_terminator{_szOutput, _dwSize};
@@ -6484,19 +6789,19 @@ static int UnlhaCore(HWND _hwnd, LPCSTR _szCmdLine, LPSTR _szOutput, DWORD _dwSi
     if (file_list.empty()) {
         return FinishCommandFailure(ERROR_NOT_ARC_FILE, ERROR_INVALID_DATA, ERROR_SUCCESS);
     }
+    // 以下の「末尾がパス区切りか」の判定は、CP932 の後続バイト 0x5C を区切りと誤認しない
+    // EndsWithInputPathSeparator で行う（例: "C:\\表" を基準ディレクトリと取り違えない）。
     if (!configured_directory.empty()) {
-        const char last = file_list.size() > 1 && !file_list[1].empty() ? file_list[1].back() : '\0';
-        if (last != '/' && last != '\\' && last != ':') {
+        if (!(file_list.size() > 1 && EndsWithInputPathSeparator(file_list[1], true))) {
             std::string directory = WStringToString(configured_directory);
-            if (!directory.empty() && directory.back() != '/' && directory.back() != '\\') directory += '\\';
+            if (!directory.empty() && !EndsWithInputPathSeparator(directory, false)) directory += '\\';
             file_list.insert(file_list.begin() + 1, directory);
         }
     }
     if (cmd_char == 'd') {
         bool has_pattern = false;
         for (size_t index = 1; index < file_list.size(); ++index) {
-            const char last = file_list[index].empty() ? '\0' : file_list[index].back();
-            if (last != '/' && last != '\\' && last != ':') has_pattern = true;
+            if (!EndsWithInputPathSeparator(file_list[index], true)) has_pattern = true;
         }
         if (!has_pattern)
             return FinishCommandFailure(ERROR_NOT_FILENAME, ERROR_INVALID_DATA, ERROR_SUCCESS);
@@ -6686,8 +6991,8 @@ static int UnlhaCore(HWND _hwnd, LPCSTR _szCmdLine, LPSTR _szOutput, DWORD _dwSi
     size_t compression_selected_count = 0;
     std::string glob_base_directory;
     if (cmd_char != 'j' && is_compress_cmd && file_list.size() > 1 && !file_list[1].empty()) {
-        const char last = file_list[1].back();
-        if (last == '/' || last == '\\' || last == ':') glob_base_directory = file_list[1];
+        // 2 バイト文字の後続バイト 0x5C を基準ディレクトリの区切りと誤認しない。
+        if (EndsWithInputPathSeparator(file_list[1], true)) glob_base_directory = file_list[1];
     }
 
     if (file_list.size() > 0) {
@@ -6813,7 +7118,7 @@ static int UnlhaCore(HWND _hwnd, LPCSTR _szCmdLine, LPSTR _szOutput, DWORD _dwSi
             // ディレクトリー行を渡さず、ファイルだけを相対名で列挙する。
             expanded_file_list.resize(1);
             std::string search_base = glob_base_directory;
-            if (search_base.empty() || (search_base.back() != '/' && search_base.back() != '\\'))
+            if (search_base.empty() || !EndsWithInputPathSeparator(search_base, false))
                 search_base.push_back('\\');
             std::vector<std::string> implicit_files;
             GlobRecursive(search_base, "*", implicit_files);
@@ -6882,12 +7187,10 @@ static int UnlhaCore(HWND _hwnd, LPCSTR _szCmdLine, LPSTR _szOutput, DWORD _dwSi
         int dest_idx = -1;
         size_t i = archive_idx + 1;
         if (i < final_argv_strs.size()) {
-            size_t len = final_argv_strs[i].length();
-            if (len > 0U) {
-                char last_char = final_argv_strs[i][len - 1];
-                if (last_char == '/' || last_char == '\\' || last_char == ':') {
-                    dest_idx = (int)i;
-                }
+            // 展開先・基準ディレクトリの判定。2 バイト文字の後続バイト 0x5C を
+            // 区切りと誤認すると、通常のファイル名を引数から除去してしまう。
+            if (EndsWithInputPathSeparator(final_argv_strs[i], true)) {
+                dest_idx = (int)i;
             }
         }
         if (dest_idx != -1) {
@@ -6985,6 +7288,10 @@ static int UnlhaCore(HWND _hwnd, LPCSTR _szCmdLine, LPSTR _szOutput, DWORD _dwSi
             }
         }
     }
+    // ここから下の通常の解放（カレントディレクトリの復元、extract_directory・
+    // compress_base_directory・argv の free）を、例外で抜けた場合にも行う。
+    CommandExecutionResourceGuard execution_resources{
+        compress_base_directory, original_argv, original_directory, dir_changed};
 
     int result = 0;
     const bool foreign_archive = command_archive.foreign_tail;
@@ -7104,6 +7411,8 @@ static int UnlhaCore(HWND _hwnd, LPCSTR _szCmdLine, LPSTR _szOutput, DWORD _dwSi
     for (char* arg : original_argv) {
         if (arg) free(arg);
     }
+    // 上で解放・復元を済ませたため、例外時の後始末を無効にする（二重解放の防止）。
+    execution_resources.Disarm();
 
     bool compatible_output_copied = false;
     const bool command_read_failure =
@@ -7387,7 +7696,20 @@ static int UnlhaCore(HWND _hwnd, LPCSTR _szCmdLine, LPSTR _szOutput, DWORD _dwSi
         } else if (size_needed > (int)_dwSize) {
             std::string tempBuffer(size_needed, 0);
             WideCharToMultiByte(CP_ACP, 0, g_last_error.c_str(), -1, &tempBuffer[0], size_needed, NULL, NULL);
-            strncpy(_szOutput, tempBuffer.c_str(), _dwSize - 1);
+            // _dwSize - 1 バイトで単純に切ると、CP932 などの 2 バイト文字の先行バイトだけが
+            // 末尾に残り、呼び出し元が後続の NUL を後続バイトとして読み得る。文字列は CP_ACP で
+            // 変換しているため、境界も CP_ACP の先行バイト判定で求め、収まらない文字は落とす。
+            // （IsInputLeadByte は Unicode モードで常に偽になるため、ここでは使わない。）
+            const size_t limit = static_cast<size_t>(_dwSize) - 1;
+            size_t kept = 0;
+            while (kept < limit && tempBuffer[kept] != '\0') {
+                const size_t width =
+                    IsDBCSLeadByteEx(CP_ACP, static_cast<BYTE>(tempBuffer[kept])) ? 2U : 1U;
+                if (kept + width > limit) break;
+                kept += width;
+            }
+            memcpy(_szOutput, tempBuffer.data(), kept);
+            _szOutput[kept] = '\0';
             _szOutput[_dwSize - 1] = '\0';
         }
     }
@@ -7421,6 +7743,7 @@ static int UnlhaCore(HWND _hwnd, LPCSTR _szCmdLine, LPSTR _szOutput, DWORD _dwSi
         ? 0 : CompressionReadErrorCode(compression_read_failures.back().second);
     return result;
 }
+} // extern "C++"（UnlhaCoreImpl）
 
 int WINAPI Unlha(HWND _hwnd, LPCSTR _szCmdLine, LPSTR _szOutput, DWORD _dwSize) {
     DllRunningScope running_scope;
@@ -7432,6 +7755,8 @@ static constexpr int WIDE_COMMAND_NOT_HANDLED = INT_MIN;
 static char ParsedWideCommandCharacter(LPCWSTR command_line);
 static int ExecuteWideUnicodeCommand(HWND hwnd, LPCWSTR command_line,
                                      LPWSTR output, DWORD output_size);
+// UnlhaW の catch が最適化で消えないよう、UnlhaCoreImpl と同じく C++ リンケージにする。
+extern "C++" {
 static int UnlhaWCore(HWND hwnd, LPCWSTR command_line, LPWSTR output, DWORD output_size);
 
 static int UnlhaWCore(HWND _hwnd, LPCWSTR _szCmdLine, LPWSTR _szOutput, DWORD _dwSize) {
@@ -7530,11 +7855,23 @@ static int UnlhaWCore(HWND _hwnd, LPCWSTR _szCmdLine, LPWSTR _szOutput, DWORD _d
 
     return result;
 }
+} // extern "C++"（UnlhaWCore）
 
 int WINAPI UnlhaW(HWND _hwnd, LPCWSTR _szCmdLine, LPWSTR _szOutput, DWORD _dwSize) {
     DllRunningScope running_scope;
     if (!running_scope) return RecordBusyError();
-    return UnlhaWCore(_hwnd, _szCmdLine, _szOutput, _dwSize);
+    try {
+        return UnlhaWCore(_hwnd, _szCmdLine, _szOutput, _dwSize);
+    } catch (const std::bad_alloc&) {
+        // UnlhaCore を通らない W 専用経路（引数の分解・ExecuteWideUnicodeCommand・
+        // 出力の W 変換）の確保失敗も WINAPI 境界を越えさせない。UnlhaCore の捕捉と同じ値。
+        // 出力領域の終端は UnlhaWCore 内の CommandOutputTerminator が巻き戻し時に行う。
+        g_lha_scoped_exit = nullptr;
+        g_last_error.clear();
+        g_last_error_code = ERROR_MORE_HEAP_MEMORY;
+        g_last_system_error = ERROR_NOT_ENOUGH_MEMORY;
+        return ERROR_MORE_HEAP_MEMORY;
+    }
 }
 
 #include <new>
@@ -7677,6 +8014,11 @@ static HARC OpenArchiveStream(FILE* file, const std::string& filename,
     }
 
     ArcHandleContext* context = ::new (raw) ArcHandleContext();
+    // headers / readOffsets は書庫の項目数だけ伸びる（件数の上限は設けない設計）。
+    // std::bad_alloc を extern "C" の WINAPI 境界へ出すとホストが異常終了するため、
+    // ここで捕捉して context・HGLOBAL・FILE を解放し、確保失敗のエラーとして返す。
+    // 戻り値と状態は、上の GlobalAlloc 失敗時（ERROR_MORE_HEAP_MEMORY）にそろえる。
+    try {
     context->filename = filename;
     context->filenameW = filename_w;
     context->sfxType = sfx_type;
@@ -7725,14 +8067,24 @@ static HARC OpenArchiveStream(FILE* file, const std::string& filename,
                 break;
             }
         }
+        // 負の packed_size は次の読み取り位置をヘッダー開始以前へ戻し、同じ項目を
+        // 無限に蓄積する。解析できないヘッダーと同じく、この項目の手前で列挙を終える
+        // （先頭項目なら下の headers.empty() で ERROR_FILE_STYLE になる）。
+        // headers と readOffsets は添字で対応する（FindNext が readOffsets[index] を読む）
+        // ため、次位置の確定に失敗した項目はどちらにも追加しない。
+        const __int64 data_start = _ftelli64(file);
+        if (data_start < 0 || header.packed_size < 0 ||
+            static_cast<unsigned __int64>(header.packed_size) >
+                static_cast<unsigned __int64>(INT64_MAX - data_start) ||
+            _fseeki64(file, data_start + header.packed_size, SEEK_SET) != 0) break;
         context->headers.push_back(header);
-        _fseeki64(file, header.packed_size, SEEK_CUR);
         context->readOffsets.push_back(_ftelli64(file));
     }
     DWORD open_system_error = ERROR_SUCCESS;
     const bool foreign_tail = !context->headers.empty() &&
         HasForeignArchiveTail(file, context->archiveSize, open_system_error);
     fclose(file);
+    file = nullptr;
     if (context->headers.empty() || foreign_tail) {
         context->~ArcHandleContext();
         GlobalUnlock(memory);
@@ -7746,12 +8098,31 @@ static HARC OpenArchiveStream(FILE* file, const std::string& filename,
     GlobalUnlock(memory);
     SetCompatError(0, open_system_error);
     return reinterpret_cast<HARC>(memory);
+    } catch (const std::bad_alloc&) {
+        // 確保失敗の時点までに読んだヘッダーは公開せず、ハンドルごと破棄する。
+        // file は読み終えて閉じた後なら nullptr にしてあるため、二重に閉じない。
+        context->~ArcHandleContext();
+        GlobalUnlock(memory);
+        GlobalFree(memory);
+        if (file) fclose(file);
+        g_archive_session_active = FALSE;
+        SetCompatError(ERROR_MORE_HEAP_MEMORY, ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
 }
 
 // ハンドルベース API
 HARC WINAPI UnlhaOpenArchive(HWND owner, LPCSTR _szFileName, DWORD mode) {
     if (IsDllRunning()) { RecordBusyError(); return nullptr; }
-    return UnlhaOpenArchiveW(owner, _szFileName ? StringToWString(_szFileName).c_str() : nullptr, mode);
+    // ANSI 名の変換で std::bad_alloc が出ても WINAPI 境界を越えさせない。
+    std::wstring wide_name;
+    try {
+        if (_szFileName) wide_name = StringToWString(_szFileName);
+    } catch (const std::bad_alloc&) {
+        SetCompatError(ERROR_MORE_HEAP_MEMORY, ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    return UnlhaOpenArchiveW(owner, _szFileName ? wide_name.c_str() : nullptr, mode);
 }
 
 extern "C++" {
@@ -7786,19 +8157,35 @@ HARC WINAPI UnlhaOpenArchiveW(HWND, LPCWSTR _szFileName, DWORD mode) {
         return nullptr;
     }
     g_archive_session_active = TRUE;
-    const std::wstring filename = PrepareOpenArchivePath(_szFileName);
+    // OpenArchiveStream へ FILE を渡す前の文字列確保（パスの整形・ANSI 名への変換・
+    // SFX 判定の小文字化）も std::bad_alloc を投げ得る。WINAPI 境界を越えさせず、
+    // 開いた FILE を閉じて OpenArchiveStream と同じ確保失敗のエラーにする。
+    // FILE の所有権は OpenArchiveStream の呼び出しで移るため、引数の評価
+    // （WStringToString など）はすべて fopen より前に済ませておく。
     FILE* file = nullptr;
-    if (_wfopen_s(&file, filename.c_str(), L"rb") != 0 || !file) {
-        SetCompatError(ERROR_FILE_OPEN, GetLastError());
+    try {
+        const std::wstring filename = PrepareOpenArchivePath(_szFileName);
+        const std::string filename_a = WStringToString(filename);
+        if (_wfopen_s(&file, filename.c_str(), L"rb") != 0 || !file) {
+            file = nullptr;
+            SetCompatError(ERROR_FILE_OPEN, GetLastError());
+            return nullptr;
+        }
+        WIN32_FILE_ATTRIBUTE_DATA attributes{};
+        const bool has_attributes =
+            GetFileAttributesExW(filename.c_str(), GetFileExInfoStandard, &attributes) != FALSE;
+        const int sfx_type = DetectSfxType(file, WidePathIsSfx(filename.c_str(), file));
+        FILE* const owned = file;
+        file = nullptr;  // 以後の解放は OpenArchiveStream が行う（内部で例外も捕捉する）。
+        return OpenArchiveStream(owned, filename_a, filename, true,
+                                 sfx_type,
+                                 has_attributes ? &attributes : nullptr, mode);
+    } catch (const std::bad_alloc&) {
+        if (file) fclose(file);
+        g_archive_session_active = FALSE;
+        SetCompatError(ERROR_MORE_HEAP_MEMORY, ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    WIN32_FILE_ATTRIBUTE_DATA attributes{};
-    const bool has_attributes =
-        GetFileAttributesExW(filename.c_str(), GetFileExInfoStandard, &attributes) != FALSE;
-    const int sfx_type = DetectSfxType(file, WidePathIsSfx(filename.c_str(), file));
-    return OpenArchiveStream(file, WStringToString(filename), filename, true,
-                             sfx_type,
-                             has_attributes ? &attributes : nullptr, mode);
 }
 
 
@@ -7844,9 +8231,12 @@ static UINT HeaderOsType(const LzHeader& header) {
     }
 }
 
+// std::string を返す内部関数なので、周囲の extern "C" ブロックから外して C++ リンケージにする（C4190）。
+extern "C++" {
 static std::string HeaderAttributeText(const LzHeader& header) {
     return DosAttributeText(HeaderAttributes(header));
 }
+} // extern "C++"
 
 static void MapHeaderToInfo(const LzHeader& hdr, const UINT code_page, INDIVIDUALINFO* _lpSearch) {
     if (!_lpSearch) return;
@@ -8774,8 +9164,9 @@ static bool SaveConfigRegistry(const ConfigDialogState& state) {
     return result;
 }
 
-static void SetDialogItemText(HWND dialog, int id, const wchar_t* text) {
-    SetDlgItemTextW(dialog, id, text);
+// 引数名は LHa エンジンのグローバル `text` を隠さない名前にする（C4459）。
+static void SetDialogItemText(HWND dialog, int id, const wchar_t* item_text) {
+    SetDlgItemTextW(dialog, id, item_text);
 }
 
 static void LocalizeConfigDialog(HWND dialog) {
@@ -8890,6 +9281,8 @@ static void ReadLocalConfigControls(HWND dialog, ConfigDialogState& state) {
 INT_PTR CALLBACK UnlhaDialogProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam);
 INT_PTR CALLBACK UnlhaLocalDlgProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam);
 
+// std::wstring を返す内部関数なので、周囲の extern "C" ブロックから外して C++ リンケージにする（C4190）。
+extern "C++" {
 static std::wstring BuildConfigOptions(const ConfigDialogState& state) {
     std::wstring options = L"-+jf";
     if (state.directoryMode != IDC_CONFIG_DIRECTORY_ABSOLUTE) options += L'-';
@@ -8908,6 +9301,7 @@ static std::wstring BuildConfigOptions(const ConfigDialogState& state) {
     options += L" -jsp" + std::to_wstring(state.badPathLevel);
     return options;
 }
+} // extern "C++"
 
 static BOOL RunConfigDialog(HWND owner, void* options, const bool wide) {
     const size_t requiredBytes = wide ? 513U * sizeof(wchar_t) : 513U;
@@ -10356,6 +10750,21 @@ static int CompressMemACore(HWND hwnd, LPCSTR command_line, const LPBYTE buffer,
         else SetFileAttributesA(input_path.c_str(), *attributes);
     }
 
+    // 既存の保存先が SFX（.com/.exe/.x、または先頭が MZ）なら、'a' は SFX 本体を残して
+    // 拡張子を .lzh に替えた名前へ出力する（cmd_add の build_standard_archive_name）。
+    // 走査する先は、コマンド実行前の状態からその実際の出力名に合わせる。
+    std::wstring scanned_archive = full_archive_w;
+    if (GetFileAttributesW(full_archive_w) != INVALID_FILE_ATTRIBUTES &&
+        archive_is_msdos_sfx1(const_cast<char*>(full_archive.c_str()))) {
+        // コアの archive_name は '/' 区切りへ正規化されており、拡張子の置換（modify_filename_extention）は
+        // '/' だけを区切りとみなす。同じ形にそろえてから出力名を求める。
+        std::string core_name = full_archive;
+        NormalizeAnsiSeparators(core_name);
+        char standard_name[FILENAME_LENGTH]{};
+        build_standard_archive_name(standard_name, &core_name[0], sizeof(standard_name));
+        scanned_archive = FilePathToWide(standard_name);
+    }
+
     std::string base = WStringToString(temp_name);
     base += "\\";
     const std::string command = "a -y -jm2" + MemoryCompressionMethodSwitches(command_line) +
@@ -10364,7 +10773,7 @@ static int CompressMemACore(HWND hwnd, LPCSTR command_line, const LPBYTE buffer,
     if (result == 0 && written) {
         *written = 0;
         FILE* archive = nullptr;
-        if (_wfopen_s(&archive, full_archive_w, L"rb") == 0 && archive) {
+        if (_wfopen_s(&archive, scanned_archive.c_str(), L"rb") == 0 && archive) {
             LzHeader header{};
             std::replace(member.begin(), member.end(), '\\', '/');
             while (ReadArchiveHeaderGuarded(archive, header)) {
@@ -10372,7 +10781,9 @@ static int CompressMemACore(HWND hwnd, LPCSTR command_line, const LPBYTE buffer,
                     *written = static_cast<DWORD>(header.packed_size);
                     break;
                 }
-                if (fseeko(archive, header.packed_size, SEEK_CUR) != 0) break;
+                // 負の packed_size は同じヘッダーへ戻り続けるため、W 版と同じく走査を打ち切る。
+                if (header.packed_size < 0 ||
+                    fseeko(archive, header.packed_size, SEEK_CUR) != 0) break;
             }
             fclose(archive);
         }
@@ -10424,24 +10835,118 @@ int WINAPI UnlhaCompressMemW(HWND hwnd, LPCWSTR command_line, const LPBYTE buffe
     }
 
     wchar_t temp_path[MAX_PATH]{};
-    wchar_t temp_archive[MAX_PATH]{};
     const DWORD temp_length = GetTempPathW(_countof(temp_path), temp_path);
-    if (!temp_length || temp_length >= _countof(temp_path) ||
-        !GetTempFileNameW(temp_path, L"ULW", 0, temp_archive)) {
+    if (!temp_length || temp_length >= _countof(temp_path)) {
         SetCompatError(ERROR_TMP_OPEN, GetLastError());
         return ERROR_TMP_OPEN;
     }
-    const std::wstring temp_archive_w(temp_archive);
+
+    // W 版は保存先を TEMP の一時書庫へ複製し、A 版の共通処理（'a'）でその一時書庫を
+    // 更新してから保存先へ戻す。一時書庫の名前は拡張子を .lzh にする。
+    // 上流の cmd_add（lhadd.c）は、既存書庫が archive_is_msdos_sfx1（拡張子 .com/.exe/.x、
+    // または内容が MZ 先頭）のとき、拡張子を .lzh に替えた別名（build_standard_archive_name）へ
+    // 出力する。保存先が SFX だと複製も MZ 先頭になるため、一時書庫が ULW*.tmp だと 'a' は
+    // ULW*.lzh へ出力し、未更新の ULW*.tmp を保存先へ戻して追加データを失っていた。
+    // 一時書庫を最初から ULW*.lzh にしておけば、上流の別名規則（最後の '.' 以降を置換）を
+    // 通っても出力先は一時書庫自身になる。
+    // GetTempFileNameW が作る ULW*.tmp は番号の予約として最後まで残し、同じ番号の
+    // ULW*.lzh を他の呼び出しと取り合わないようにする。両方とも、成功・失敗のどの経路でも
+    // このスコープを抜けるときに削除する（成功時の .lzh は保存先へ移動済み）。
+    struct TemporaryArchiveFiles final {
+        std::wstring reservation;
+        std::wstring archive;
+        ~TemporaryArchiveFiles() {
+            const DWORD previous_error = GetLastError();
+            if (!archive.empty()) DeleteFileW(archive.c_str());
+            if (!reservation.empty()) DeleteFileW(reservation.c_str());
+            SetLastError(previous_error);
+        }
+    } temporary;
     const bool destination_exists =
         GetFileAttributesW(full_archive) != INVALID_FILE_ATTRIBUTES;
-    if (destination_exists &&
-        !CopyFileW(full_archive, temp_archive_w.c_str(), FALSE)) {
-        const DWORD system_error = GetLastError();
-        DeleteFileW(temp_archive);
-        SetCompatError(ERROR_ARC_FILE_OPEN, system_error);
-        return ERROR_ARC_FILE_OPEN;
+    {
+        // 既存の ULW*.lzh（他の処理の残骸など）とは衝突させない。衝突した予約は、
+        // 同じ番号が再び払い出されないよう確保を終えるまで残してから消す。
+        std::vector<std::wstring> rejected_reservations;
+        const auto release_rejected = [&rejected_reservations]() {
+            const DWORD previous_error = GetLastError();
+            for (const std::wstring& path : rejected_reservations) DeleteFileW(path.c_str());
+            rejected_reservations.clear();
+            SetLastError(previous_error);
+        };
+        DWORD reserve_error = ERROR_FILE_EXISTS;
+        for (int attempt = 0; attempt < 16 && temporary.archive.empty(); ++attempt) {
+            wchar_t reserved[MAX_PATH]{};
+            if (!GetTempFileNameW(temp_path, L"ULW", 0, reserved)) {
+                reserve_error = GetLastError();
+                break;
+            }
+            std::wstring candidate(reserved);
+            const size_t dot = candidate.find_last_of(L'.');
+            const size_t separator = candidate.find_last_of(L"\\/");
+            if (dot == std::wstring::npos || (separator != std::wstring::npos && dot < separator))
+                candidate += L".lzh";
+            else
+                candidate.replace(dot, std::wstring::npos, L".lzh");
+            if (destination_exists) {
+                // 既存ファイルを上書きしない複製で、名前の確保と複製を同時に行う。
+                if (CopyFileW(full_archive, candidate.c_str(), TRUE)) {
+                    temporary.reservation = reserved;
+                    temporary.archive = candidate;
+                    break;
+                }
+                const DWORD copy_error = GetLastError();
+                if (copy_error == ERROR_FILE_EXISTS || copy_error == ERROR_ALREADY_EXISTS) {
+                    rejected_reservations.push_back(reserved);
+                    continue;
+                }
+                // 複製そのものの失敗は従来どおり書庫を開けないエラーにする。
+                // 予約済みの名前なので、途中まで作られた複製は消してよい。
+                DeleteFileW(candidate.c_str());
+                DeleteFileW(reserved);
+                release_rejected();
+                SetCompatError(ERROR_ARC_FILE_OPEN, copy_error);
+                return ERROR_ARC_FILE_OPEN;
+            }
+            // 新規作成では 'a' が一時書庫を排他的に新規作成するため、名前が空いていることだけ確かめる。
+            if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                GetLastError() == ERROR_FILE_NOT_FOUND) {
+                temporary.reservation = reserved;
+                temporary.archive = candidate;
+                break;
+            }
+            rejected_reservations.push_back(reserved);
+        }
+        release_rejected();
+        if (temporary.archive.empty()) {
+            SetCompatError(ERROR_TMP_OPEN, reserve_error);
+            return ERROR_TMP_OPEN;
+        }
     }
-    if (!destination_exists) DeleteFileW(temp_archive);
+    const std::wstring temp_archive_w = temporary.archive;
+    const wchar_t* const temp_archive = temp_archive_w.c_str();
+
+    // 'a' の結果を戻す先は、A 版（保存先をそのまま 'a' に渡す）と同じ出力先の規則に合わせる。
+    // 既存の保存先が archive_is_msdos_sfx1 に当たるなら、SFX 本体は残して拡張子を .lzh に
+    // 替えた名前へ出力し、そうでなければ保存先そのものを置き換える。判定は上流と同じく
+    // 拡張子（.com/.exe/.x）または内容の MZ 先頭（WidePathIsSfx が同じ条件を持つ）。
+    // 拡張子の置換は modify_filename_extention と同じく最後の区切り以降の最後の '.' から行い、
+    // '.' がなければ付け足す（A 版はパスの '\\' を '/' に直してから渡すため、両方を区切りとみなす）。
+    std::wstring final_destination = full_archive;
+    if (destination_exists) {
+        FILE* probe = nullptr;
+        const bool opened = _wfopen_s(&probe, full_archive, L"rb") == 0 && probe;
+        const bool sfx_destination = WidePathIsSfx(full_archive, opened ? probe : nullptr);
+        if (opened) fclose(probe);
+        if (sfx_destination) {
+            const size_t dot = final_destination.find_last_of(L'.');
+            const size_t separator = final_destination.find_last_of(L"\\/");
+            if (dot == std::wstring::npos || (separator != std::wstring::npos && dot < separator))
+                final_destination += L".lzh";
+            else
+                final_destination.replace(dot, std::wstring::npos, L".lzh");
+        }
+    }
 
     char placeholder_buffer[64]{};
     _snprintf_s(placeholder_buffer, _TRUNCATE, "__ulhare_mem_%08lX.bin",
@@ -10462,7 +10967,7 @@ int WINAPI UnlhaCompressMemW(HWND hwnd, LPCWSTR command_line, const LPBYTE buffe
     g_forced_header_names.clear();
 
     if (result != 0) {
-        DeleteFileW(temp_archive);
+        // 一時書庫と予約は temporary のデストラクターが消す。
         return result;
     }
     DWORD compressed_size = 0;
@@ -10470,24 +10975,38 @@ int WINAPI UnlhaCompressMemW(HWND hwnd, LPCWSTR command_line, const LPBYTE buffe
         FILE* archive = nullptr;
         if (_wfopen_s(&archive, temp_archive, L"rb") == 0 && archive) {
             LzHeader header{};
-            while (get_header(archive, &header)) {
+            // UnlhaCore はここに来る前にコマンド用の longjmp ガードを外している。
+            // 一時書庫は 'a' の出力そのもの（保存先が SFX でも上の .lzh 名により同名へ出力される）
+            // だが、既存項目は保存先から複製した書庫由来のバイトのまま残っている。
+            // get_header の exit がホストプロセスの終了にならないよう、A 版と同じ
+            // 局所ガード付きで読む。
+            while (ReadArchiveHeaderGuarded(archive, header)) {
                 if (HeaderNameToWString(header, ConfiguredArchiveCodePage()) == header_member) {
                     compressed_size = static_cast<DWORD>(header.packed_size);
                     break;
                 }
-                if (fseeko(archive, header.packed_size, SEEK_CUR) != 0) break;
+                // 負の packed_size は同じヘッダーへ戻り続けるため、走査を打ち切る。
+                if (header.packed_size < 0 ||
+                    fseeko(archive, header.packed_size, SEEK_CUR) != 0) break;
             }
             fclose(archive);
         }
     }
-    if (GetFileAttributesW(temp_archive) == INVALID_FILE_ATTRIBUTES ||
-        !MoveFileExW(temp_archive_w.c_str(), full_archive,
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD system_error = GetLastError();
-        DeleteFileW(temp_archive);
-        SetCompatError(ERROR_CANNOT_WRITE, system_error);
-        return ERROR_CANNOT_WRITE;
+    {
+        // 置換は A 版の 'a' と同じ CommitCompressionArchiveW で行う。TEMP と保存先が別ボリュームの
+        // 場合、MoveFileExW だけでは ERROR_NOT_SAME_DEVICE で失敗する（従来は 0x8013 を返した）。
+        // 別ボリューム分岐が保存先フォルダーに作る LHC*.tmp は、失敗時にこのスコープの
+        // CommandCompressionTemporaryFiles が消す（UnlhaCore のスコープは既に終わっている）。
+        const CommandCompressionTemporaryFiles staging_files;
+        if (GetFileAttributesW(temp_archive) == INVALID_FILE_ATTRIBUTES ||
+            CommitCompressionArchiveW(temp_archive_w, final_destination) != 0) {
+            const DWORD system_error = GetLastError();
+            SetCompatError(ERROR_CANNOT_WRITE, system_error);
+            return ERROR_CANNOT_WRITE;
+        }
     }
+    // 一時書庫は保存先へ移動済み（別ボリュームでは複製後に削除済み）。同じ名前を消さない。
+    temporary.archive.clear();
     if (written) *written = compressed_size;
     SetCompatError(0);
     return 0;

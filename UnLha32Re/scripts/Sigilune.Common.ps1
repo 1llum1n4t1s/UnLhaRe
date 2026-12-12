@@ -33,6 +33,19 @@ function Connect-Sigilune {
 }
 
 # ファイルへ署名し、Sigilune の検証（有効・署名者一致・タイムスタンプ）に加えて署名者の CN を照合する。
+# 署名者証明書の CN が期待値と完全一致するかを返す。
+# Subject 文字列の前方一致（-like "CN=名前*"）では、同じ接頭辞を持つ別の CN（"名前 Ltd" など）や
+# CN 以外の RDN が先頭に来る形式を正しく区別できないため、証明書から CN だけを取り出して比較する。
+function Test-SignerCommonName {
+    param(
+        [Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+        [Parameter(Mandatory)][string]$CommonName
+    )
+    if ($null -eq $Certificate) { return $false }
+    $actual = $Certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    return $actual -ceq $CommonName
+}
+
 function Invoke-SigiluneSign {
     param(
         [Parameter(Mandatory)][string]$SigiluneExe,
@@ -43,7 +56,7 @@ function Invoke-SigiluneSign {
     if ($LASTEXITCODE -ne 0) { throw "Sigilune の署名に失敗しました (exit $LASTEXITCODE): $($Path -join ', ')" }
     foreach ($file in $Path) {
         $signature = Get-AuthenticodeSignature -LiteralPath $file
-        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike "CN=$CertificateSubjectName*" -or -not $signature.TimeStamperCertificate) {
+        if ($signature.Status -ne 'Valid' -or -not (Test-SignerCommonName $signature.SignerCertificate $CertificateSubjectName) -or -not $signature.TimeStamperCertificate) {
             throw "署名検証に失敗しました: $file → $($signature.Status)"
         }
     }

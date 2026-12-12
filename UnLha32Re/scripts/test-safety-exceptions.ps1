@@ -129,6 +129,13 @@ if ($fsutil) {
     # 生成した空ディレクトリーの属性だけを変更する。ACL 変更・権限昇格は行わない。
     $capabilityRows = @(& $fsutil.Source file setCaseSensitiveInfo $capabilityDirectory enable 2>&1)
     $caseSensitiveAvailable = $LASTEXITCODE -eq 0
+    if ($caseSensitiveAvailable) {
+        # fsutil は権限不足（0x5）でも終了コード 0 を返す環境があるため、大小文字だけが異なる
+        # 2 ファイルを実際に作れるかで可用性を確かめる。
+        [IO.File]::WriteAllText((Join-Path $capabilityDirectory 'probe.bin'), 'a')
+        [IO.File]::WriteAllText((Join-Path $capabilityDirectory 'PROBE.BIN'), 'b')
+        $caseSensitiveAvailable = @(Get-ChildItem -LiteralPath $capabilityDirectory -File).Count -eq 2
+    }
     [IO.File]::WriteAllLines((Join-Path $Workspace 'case-sensitive-capability.txt'),[string[]]$capabilityRows,[Text.UTF8Encoding]::new($false))
 }
 if (-not $caseSensitiveAvailable) {

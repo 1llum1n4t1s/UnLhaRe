@@ -119,6 +119,13 @@ function Get-DwmRawSample {
             Available = $true
             SampleUtc = [DateTime]::UtcNow.ToString('o')
             ProcessId = $processId
+            # 追加の CIM 問い合わせなしで、すでに取得した Win32_Process から資源量を読む。
+            Resources = [pscustomobject]@{
+                HandleCount     = [int64]$process.HandleCount
+                PrivateBytes    = [int64]$process.PrivatePageCount
+                WorkingSetBytes = [int64]$process.WorkingSetSize
+                ThreadCount     = [int64]$process.ThreadCount
+            }
             RawSample = [pscustomobject]@{
                 ProcessId           = $processId
                 PercentProcessorTime = [decimal]$raw.PercentProcessorTime
@@ -133,6 +140,84 @@ function Get-DwmRawSample {
             ProcessId  = $null
             RawSample  = $null
             UnavailableReason = "cim-error: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Get-GuiObjectSample {
+    [CmdletBinding()]
+    param([string[]]$ProcessNames = @('CompatibilityTests', 'DesktopRunner'))
+
+    # 試験プロセスが開いたままにしているウィンドウ等（USER）と GDI オブジェクトの数。
+    # DWM のウィンドウ資源が増え続ける原因の切り分けに使う。取得できなければ空で返す。
+    try {
+        if (-not ('UnLhaRe.GuiResources' -as [type])) {
+            Add-Type -Namespace UnLhaRe -Name GuiResources -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern uint GetGuiResources(System.IntPtr process, uint flags);
+'@
+        }
+        $rows = foreach ($name in $ProcessNames) {
+            foreach ($process in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+                try {
+                    [pscustomobject]@{
+                        Name    = $process.ProcessName
+                        Id      = $process.Id
+                        Gdi     = [int][UnLhaRe.GuiResources]::GetGuiResources($process.Handle, 0)
+                        User    = [int][UnLhaRe.GuiResources]::GetGuiResources($process.Handle, 1)
+                        Handles = [int]$process.HandleCount
+                    }
+                } catch { }
+            }
+        }
+        @($rows)
+    } catch {
+        @()
+    }
+}
+
+function New-ResourceRecord {
+    [CmdletBinding()]
+    param([object]$DwmResources, [object[]]$GuiObjects = @())
+
+    $user = 0; $gdi = 0
+    foreach ($row in $GuiObjects) { $user += [int]$row.User; $gdi += [int]$row.Gdi }
+    [pscustomobject]@{
+        DwmHandles          = if ($null -ne $DwmResources) { $DwmResources.HandleCount } else { $null }
+        DwmPrivateBytes     = if ($null -ne $DwmResources) { $DwmResources.PrivateBytes } else { $null }
+        DwmWorkingSetBytes  = if ($null -ne $DwmResources) { $DwmResources.WorkingSetBytes } else { $null }
+        TestProcessCount    = @($GuiObjects).Count
+        TestUserObjects     = $user
+        TestGdiObjects      = $gdi
+    }
+}
+
+function Measure-Resources {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$Observation, [Parameter(Mandatory)][hashtable]$Stats)
+
+    # 測定の失敗で監視本体を止めない。
+    try {
+        $dwm = if ($null -ne $Observation.PSObject.Properties['Resources']) { $Observation.Resources } else { $null }
+        $record = New-ResourceRecord -DwmResources $dwm -GuiObjects @(Get-GuiObjectSample)
+        Update-ResourceStats -Stats $Stats -Record $record
+        $record
+    } catch {
+        $null
+    }
+}
+
+function Update-ResourceStats {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Stats, [Parameter(Mandatory)][object]$Record)
+
+    if ($null -eq $Stats.First) { $Stats.First = $Record }
+    $Stats.Last = $Record
+    foreach ($pair in @(@('PeakDwmHandles', 'DwmHandles'), @('PeakDwmPrivateBytes', 'DwmPrivateBytes'),
+            @('PeakTestUserObjects', 'TestUserObjects'), @('PeakTestGdiObjects', 'TestGdiObjects'))) {
+        $value = $Record.($pair[1])
+        if ($null -ne $value -and ($null -eq $Stats[$pair[0]] -or $value -gt $Stats[$pair[0]])) {
+            $Stats[$pair[0]] = $value
         }
     }
 }
@@ -435,6 +520,8 @@ function Invoke-DwmMonitor {
     $errors = [Collections.Generic.List[object]]::new()
     $dwmProcessIds = [Collections.Generic.HashSet[int]]::new()
     $sampleCount = 0
+    $resourceStats = @{ First = $null; Last = $null; PeakDwmHandles = $null; PeakDwmPrivateBytes = $null
+        PeakTestUserObjects = $null; PeakTestGdiObjects = $null }
     $measuredSampleCount = 0
     $unavailableSampleCount = 0
     $highCpuSampleCount = 0
@@ -477,6 +564,7 @@ function Invoke-DwmMonitor {
                 CpuPercent        = $null
                 ConsecutiveHighCpu = 0
                 Reason            = $null
+                Resources         = Measure-Resources -Observation $initialSample -Stats $resourceStats
             }
         } else {
             $measurementUnavailable = $true
@@ -618,6 +706,7 @@ function Invoke-DwmMonitor {
                         CpuPercent         = $cpuPercent
                         ConsecutiveHighCpu = $currentConsecutive
                         Reason             = $reason
+                        Resources          = Measure-Resources -Observation $observation -Stats $resourceStats
                     }) $script:MaximumSamples
 
                 if ($sustainedHighCpuDetected -and -not $traceAttempted) {
@@ -750,7 +839,14 @@ function Invoke-DwmMonitor {
             PeakCpuPercent            = $peakCpuPercent
             PeakConsecutiveHighCpu    = $peakConsecutive
             SustainedHighCpuDetected  = $sustainedHighCpuDetected
-            WprAvailable              = $wprAvailable
+            # 資源量は情報用で、状態（Status）の判定には使わない。
+            ResourceFirst             = $resourceStats.First
+            ResourceLast              = $resourceStats.Last
+            PeakDwmHandles            = $resourceStats.PeakDwmHandles
+            PeakDwmPrivateBytes       = $resourceStats.PeakDwmPrivateBytes
+            PeakTestUserObjects       = $resourceStats.PeakTestUserObjects
+            PeakTestGdiObjects        = $resourceStats.PeakTestGdiObjects
+            WprAvailable             = $wprAvailable
             WprInstanceName           = $instanceName
             TraceStartedUtc           = if ($null -ne $traceStartedUtc) { $traceStartedUtc.ToString('o') } else { $null }
             TraceCompletedUtc         = if ($null -ne $traceCompletedUtc) { $traceCompletedUtc.ToString('o') } else { $null }

@@ -143,9 +143,29 @@ static char     new_archive_name_buffer[FILENAME_LENGTH];
 static char    *new_archive_name;
 static time_t most_recent;      /* for time-stamp archiving */
 
+/*
+ * 旧書庫の項目を読み飛ばす・複写する前に、次ヘッダー位置が前へ進むことを確かめる。
+ * 拡張 0x42（64 bit サイズ）や level 1 の拡張長差引きで packed_size が負になると、
+ * 「ヘッダー直後から packed_size 進む」seek がヘッダー開始以前へ戻り、同じヘッダーを
+ * 読み続けて終わらない（copy_old_one では header_size + packed_size <= 0 で copyfile が
+ * 進まない）。get_header 自体で拒否すると既存の個別エラーの戻り値が変わるため、
+ * 呼出し側の前進確認として、展開・一覧（Cannot seek to next header position）と同じ
+ * 致命的エラーで打ち切る。cleanup が一時書庫を消し、元の書庫は置き換えない。
+ * 正常な書庫の packed_size は 0 以上なので結果は変わらない。
+ */
+static void
+require_forward_member(const LzHeader *hdr)
+{
+    if (hdr->packed_size < 0 ||
+        (off_t)hdr->header_size + hdr->packed_size <= 0)
+        fatal_error("Cannot seek to next header position from \"%s\"", hdr->name);
+}
+
 static void
 copy_old_one(FILE *oafp, FILE *nafp, LzHeader *hdr)
 {
+    /* 呼出し元の確認漏れや和の桁あふれに備え、複写量が正であることをここでも確かめる。 */
+    require_forward_member(hdr);
     if (noexec) {
         fseeko(oafp, hdr->header_size + hdr->packed_size, SEEK_CUR);
     }
@@ -292,6 +312,7 @@ append_it(char *name, FILE *oafp, FILE *nafp)
             g_update_archive_fp = NULL;
             break;
         }
+        require_forward_member(&ahdr);
         Lha_RecordEnumHeader(&ahdr);
         notify_add_old_member(&ahdr);
 
@@ -434,6 +455,7 @@ find_update_files(FILE *oafp)  /* oafp: old archive */
 
     init_sp(&sp);
     while (get_header(oafp, &hdr)) {
+        require_forward_member(&hdr);
         if ((hdr.unix_mode & UNIX_FILE_TYPEMASK) == UNIX_FILE_REGULAR) {
             if (stat(hdr.name, &stbuf) >= 0)    /* exist ? */
                 add_sp(&sp, hdr.name, (int)strlen(hdr.name) + 1);
@@ -463,6 +485,7 @@ delete(FILE *oafp, FILE *nafp)
 
     old_header_pos = ftello(oafp);
     while (get_header(oafp, &ahdr)) {
+        require_forward_member(&ahdr);
         Lha_RecordEnumHeader(&ahdr);
         if (need_file_header(&ahdr) && Lha_InvokeEnumMember(&ahdr, NULL, 0)) { /* skip */
             fseeko(oafp, ahdr.packed_size, SEEK_CUR);
@@ -557,6 +580,16 @@ report_archive_name_if_different()
 void
 temporary_to_new_archive_file(off_t new_archive_size)
 {
+#ifdef LHA_LIBRARY
+    /*
+     * DLL では "-" を標準出力とみなさない（上流 CLI だけの特例）。"-" という名前を含め、
+     * 一時書庫は常に互換層の確定処理で新しい書庫名へ置き換える。
+     */
+    (void)new_archive_size;
+    if (Lha_CommitCompressionArchive(temporary_name, new_archive_name) < 0)
+        fatal_error("Cannot replace archive file \"%s\"", new_archive_name);
+    return;
+#else
     FILE *oafp, *nafp;
 
     if (!strcmp(new_archive_name, "-")) {
@@ -567,17 +600,11 @@ temporary_to_new_archive_file(off_t new_archive_size)
 #endif
     }
     else {
-#ifdef LHA_LIBRARY
-        if (Lha_CommitCompressionArchive(temporary_name, new_archive_name) < 0)
-            fatal_error("Cannot replace archive file \"%s\"", new_archive_name);
-        return;
-#else
         unlink(new_archive_name);
         if (rename(temporary_name, new_archive_name) == 0)
             return;
         nafp = xfopen(new_archive_name, WRITE_BINARY);
         writing_filename = archive_name;
-#endif
     }
 
     oafp = xfopen(temporary_name, READ_BINARY);
@@ -589,6 +616,7 @@ temporary_to_new_archive_file(off_t new_archive_size)
 
     recover_archive_when_interrupt = FALSE;
     unlink(temporary_name);
+#endif /* LHA_LIBRARY */
 }
 
 /* ------------------------------------------------------------------------ */
@@ -857,6 +885,7 @@ cmd_add()
     if (oafp) {
         old_header = ftello(oafp);
         while (!Lha_ShouldDiscardCompressionUpdate() && get_header(oafp, &ahdr)) {
+            require_forward_member(&ahdr);
             Lha_RecordEnumHeader(&ahdr);
             notify_add_old_member(&ahdr);
             if (noexec)
@@ -985,10 +1014,17 @@ cmd_delete()
     /* open old archive if exist */
     if ((oafp = open_old_archive()) == NULL)
         fatal_error("Cannot open archive file \"%s\"", archive_name);
+    /*
+     * ヘッダー解析の error()+exit(1)、取消、一時ファイル作成失敗の longjmp でも共通 cleanup が
+     * 旧書庫を閉じるよう、cmd_add と同じく g_update_archive_fp へ登録する。
+     * 正常経路では fclose の直後に外す。
+     */
+    g_update_archive_fp = oafp;
 
     /* exit if no operation */
     if (cmd_filec == 0) {
         fclose(oafp);
+        g_update_archive_fp = NULL;
         warning("No files given in argument, do nothing.");
         return;
     }
@@ -1008,10 +1044,13 @@ cmd_delete()
     nafp = NULL;                /* avoid compiler warnings `uninitialized' */
     if (!noexec)
         nafp = build_temporary_file();
+    /* delete() の途中で longjmp しても、cleanup() が一時書庫の FILE を閉じて消せるようにする */
+    g_outfp = nafp;
 
     /* build new archive file */
     delete(oafp, nafp);
     fclose(oafp);
+    g_update_archive_fp = NULL;
 
     new_archive_size = 0;       /* avoid compiler warnings `uninitialized' */
     if (!noexec) {
@@ -1027,6 +1066,7 @@ cmd_delete()
             new_archive_size = tmp;
 
         fclose(nafp);
+        g_outfp = NULL;
     }
 
     /* build backup archive file */
