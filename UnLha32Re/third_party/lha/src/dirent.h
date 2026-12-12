@@ -26,6 +26,7 @@ typedef struct {
 extern void set_lha_error_invalid_char(const char* name);
 extern void fatal_error(char *fmt, ...);
 extern unsigned int Lha_GetPathCodePage(void);
+extern int Lha_FindLastPathSeparator(const char* path);
 
 static __inline DIR *opendir(const char *name) {
     DIR *dir = (DIR *)malloc(sizeof(DIR));
@@ -34,7 +35,8 @@ static __inline DIR *opendir(const char *name) {
     if (!path) { free(dir); return NULL; }
     strcpy(path, name);
     size_t len = strlen(path);
-    if (len > 0 && path[len-1] != '/' && path[len-1] != '\\') {
+    /* 末尾が CP932 の後続バイト 0x5C の名前（「表」など）は区切りではない。 */
+    if (len > 0 && Lha_FindLastPathSeparator(path) != (int)len - 1) {
         strcat(path, "/*");
     } else {
         strcat(path, "*");

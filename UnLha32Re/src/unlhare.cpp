@@ -340,6 +340,12 @@ static size_t FindLastInputPathSeparator(const std::string& value) {
     return found;
 }
 
+// C コア（lhadd.c、dirent.h）向け。最後の区切りの位置を返し、なければ -1。
+extern "C" int Lha_FindLastPathSeparator(const char* path) {
+    const size_t found = FindLastInputPathSeparator(path);
+    return found == std::string::npos ? -1 : static_cast<int>(found);
+}
+
 static UINT ConfiguredArchiveCodePage() {
     const UINT code_page = g_code_page.load();
     // 元 DLL の日本語版既定値 CP_THREAD_ACP は、書庫名の読み取りでは CP932 として働く。
@@ -9818,7 +9824,8 @@ static bool ParseMemoryCommand(const char* command_line, std::string& archive, s
     if (operands.empty()) return false;
     archive = operands[0];
     if (operands.size() > 1) member = operands[1];
-    std::replace(member.begin(), member.end(), '\\', '/');
+    // CP932 の後続バイト 0x5C（「表」など）を区切りとして置き換えない。
+    NormalizeAnsiSeparators(member);
     return true;
 }
 
@@ -10478,14 +10485,18 @@ static bool CreateDirectoriesForFileW(const std::wstring& path);
 
 static bool CreateDirectoriesForFile(const std::string& path) {
     if (g_unicode_mode.load()) return CreateDirectoriesForFileW(StringToWString(path));
-    size_t cursor = path.find_first_of("\\/");
-    while (cursor != std::string::npos) {
+    // find_first_of はバイト単位で、CP932 の後続バイト 0x5C を区切りと誤認する。文字単位で走査する。
+    for (size_t cursor = 0; cursor < path.size(); ++cursor) {
+        if (IsInputLeadByte(static_cast<BYTE>(path[cursor])) && cursor + 1 < path.size()) {
+            ++cursor;
+            continue;
+        }
+        if (path[cursor] != '\\' && path[cursor] != '/') continue;
         if (cursor > 0 && path[cursor - 1] != ':') {
             const std::string directory = path.substr(0, cursor);
             if (!directory.empty() && !CreateDirectoryA(directory.c_str(), NULL) &&
                 GetLastError() != ERROR_ALREADY_EXISTS) return false;
         }
-        cursor = path.find_first_of("\\/", cursor + 1);
     }
     return true;
 }
@@ -10775,7 +10786,7 @@ static int CompressMemACore(HWND hwnd, LPCSTR command_line, const LPBYTE buffer,
         FILE* archive = nullptr;
         if (_wfopen_s(&archive, scanned_archive.c_str(), L"rb") == 0 && archive) {
             LzHeader header{};
-            std::replace(member.begin(), member.end(), '\\', '/');
+            NormalizeAnsiSeparators(member);
             while (ReadArchiveHeaderGuarded(archive, header)) {
                 if (HeaderNameToString(header, ConfiguredArchiveCodePage()) == member) {
                     *written = static_cast<DWORD>(header.packed_size);

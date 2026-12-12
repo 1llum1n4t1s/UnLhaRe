@@ -498,4 +498,20 @@ if ($LASTEXITCODE -ne 0 -or $dotRows -notcontains 'result=0' -or $dotWritten.Cou
     throw "親フォルダー名に '.' がある SFX の保存先で CompressMemA の written が誤っています: $($dotRows -join ';')"
 }
 
-Write-Host "Untrusted input safety: oversized extension, 7 reserved devices, 2 boundary names, 2 listing, 4 DOS timestamp, 2 header-writer (+control), drive-qualified path, rescan exit, CompressMemW/CompressMemA SFX target, leaf '..' and './' directory, negative packed size, unknown UNIX mode, and 3 CP932 trail-byte 0x5C compression cases passed; cross-volume CompressMemW $k2Status"
+# (持越し) CompressMemA が書庫内のメンバーを照合して written を返すとき、メンバー名の '\\'→'/' 置換が
+# CP932 の後続バイト 0x5C（「表」=95 5C）を区切りとして壊さない。「表」を末尾・途中に含む名前で written が 0 にならない。
+# （一時ファイルの親ディレクトリ作成とコマンド解析の同種の修正は、この試験では区別して観測できない。
+# ディレクトリ付きの名前は ASCII でも格納名が一致せず written=0 になる別の挙動のため、ここでは扱わない。）
+$cpMemRoot = Join-Path $Workspace 'compress-mem-cp932-member'
+New-Item -ItemType Directory -Path $cpMemRoot | Out-Null
+$cpMemArchive = Join-Path $cpMemRoot 'target.lzh'
+foreach ($cpMemName in @(([string][char]0x8868), ([string][char]0x8868 + '.txt'))) {
+    if (Test-Path -LiteralPath $cpMemArchive) { Remove-Item -LiteralPath $cpMemArchive -Force }
+    $cpMemRows = @(& $runner --timeout-seconds 20 $TestProgram --compress-mem-written-probe-a $Candidate ('"' + $cpMemArchive + '" "' + $cpMemName + '"'))
+    $cpMemWritten = @($cpMemRows -match '^written=([0-9]+)$')
+    if ($LASTEXITCODE -ne 0 -or $cpMemRows -notcontains 'result=0' -or $cpMemWritten.Count -ne 1 -or
+        $cpMemWritten[0] -ne 'written=5' -or -not (Test-Path -LiteralPath $cpMemArchive)) {
+        throw "CP932 の後続バイト 0x5C を含むメンバー名 '$cpMemName' で CompressMemA が失敗または written が不正です: $($cpMemRows -join ';')"
+    }
+}
+Write-Host "Untrusted input safety: oversized extension, 7 reserved devices, 2 boundary names, 2 listing, 4 DOS timestamp, 2 header-writer (+control), drive-qualified path, rescan exit, CompressMemW/CompressMemA SFX target, leaf '..' and './' directory, negative packed size, unknown UNIX mode, 3 CP932 trail-byte 0x5C compression cases, and 2 CompressMemA CP932 member names passed; cross-volume CompressMemW $k2Status"

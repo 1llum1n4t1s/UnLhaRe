@@ -52,18 +52,15 @@ static void
 set_progress_directory_destination(const char *name)
 {
     char fullpath[FILENAME_LENGTH];
-    char *slash, *backslash, *separator;
+    int separator;
     if (Lha_FullPath(fullpath, name, sizeof(fullpath)) == NULL) {
         Lha_SetProgressDestination("");
         return;
     }
-    slash = strrchr(fullpath, '/');
-    backslash = strrchr(fullpath, '\\');
-    separator = slash;
-    if (!separator || (backslash && backslash > separator))
-        separator = backslash;
-    if (separator)
-        separator[1] = '\0';
+    /* strrchr はバイト単位で、CP932 の後続バイト 0x5C を区切りと誤認する。 */
+    separator = Lha_FindLastPathSeparator(fullpath);
+    if (separator >= 0)
+        fullpath[separator + 1] = '\0';
     else
         fullpath[0] = '\0';
     Lha_SetProgressDestination(fullpath);
