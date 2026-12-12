@@ -5,8 +5,12 @@
 
 use super::mf::{Finder, MAX_LEN, Match, Scope, common};
 use super::mix::LitMix;
-use super::rc::{BIT_PRICE, Coder, PROB_INIT, Prices, RangeDec, RangeEnc};
+use super::rc::{BIT_PRICE, Coder, PROB_INIT, PROB16_INIT, Prices, RangeDec, RangeEnc};
 
+/// `decode_segment` の literal の符号（const generic の値）。
+pub const LIT_LZMA: u8 = 0;
+pub const LIT_MIX: u8 = 1;
+pub const LIT_FINE: u8 = 2;
 const LC: u32 = 3;
 const POS_STATES: usize = 4;
 const PB_MASK: usize = POS_STATES - 1;
@@ -127,11 +131,13 @@ struct NearCode {
 const NEAR_MAX_DIFF: u32 = 1 << 16;
 
 impl Model {
-    /// `lit_mix` は literal の混合（revision 15 の method 2 の復号と、2 本の符号器で書く encoder）を使うか。
+    /// `lit_mix` は literal の混合（revision 15 以降の method 2 の復号と、2 本の符号器で書く encoder）を使うか。
+    /// `fine` は literal の表を 16bit 確率にするか（revision 16 の method 3 の復号と 3 本目の符号器）。
     /// slot 文脈の行数は model の大きさに影響しない（常に 8 行を持ち、使う行だけが変わる）。
-    fn new(lit_mix: bool) -> Self {
+    fn new(lit_mix: bool, fine: bool) -> Self {
         Self {
-            literal: vec![PROB_INIT; LIT_SIZE << LC],
+            // method 3（`fine`）の literal 表は 16bit 確率（初期値 0.5）。他の確率は 11bit のまま。
+            literal: vec![if fine { PROB16_INIT } else { PROB_INIT }; LIT_SIZE << LC],
             is_match: [PROB_INIT; STATES * POS_STATES],
             is_rep: [PROB_INIT; STATES],
             g0: [PROB_INIT; STATES],
@@ -283,10 +289,11 @@ fn source_ok(scope: &Scope, s: usize, len: usize) -> bool {
 /// 同じ wave の他 segment（wave_start..seg_start）は読まないので、並列に復号できる。
 /// 距離は window 未満に限り、base より前（file 先頭より前・保持外）を指す参照は誤りとして拒否する。
 /// `NEAR` は frame revision 2 以降（近傍距離符号あり）か。`WIDE` は frame revision 4（距離 slot の文脈が
-/// 長さ 8 区分）か。`LITMIX` は frame revision 4 の method 2（literal の混合あり）か。const generic で単相化
+/// 長さ 8 区分）か。`LIT` は literal の符号：`LIT_LZMA`（LZMA の 11bit 確率）、`LIT_MIX`（frame revision 4 以降の
+/// method 2、混合あり）、`LIT_FINE`（frame revision 5 の method 3、16bit 確率）。const generic で単相化
 /// するので、revision 1〜3 と revision 4 の method 1 の経路は literal の混合の分岐・model を一切持たず、
 /// 従来（revision 14）と同じ速度で復号する。
-pub fn decode_segment<const NEAR: bool, const WIDE: bool, const LITMIX: bool>(
+pub fn decode_segment<const NEAR: bool, const WIDE: bool, const LIT: u8>(
     body: &[u8],
     base: &impl Base,
     own: &mut Vec<u8>,
@@ -302,7 +309,7 @@ pub fn decode_segment<const NEAR: bool, const WIDE: bool, const LITMIX: bool>(
     let known = true;
     let size = scope.end - seg;
     let mut rc = RangeDec::new(body).map_err(|_| "LLZ range coder header")?;
-    let mut m = Model::new(LITMIX);
+    let mut m = Model::new(LIT == LIT_MIX, LIT == LIT_FINE);
     let (mut rep0, mut rep1, mut rep2, mut rep3) = (0usize, 0usize, 0usize, 0usize);
     let mut state = 0usize;
     // 絶対位置 s の byte（自 segment なら own、wave より前なら base）。
@@ -322,7 +329,30 @@ pub fn decode_segment<const NEAR: bool, const WIDE: bool, const LITMIX: bool>(
             let lb = lit_base(prev);
             // 一致byte文脈は、その byte を読める場合だけ使う（符号化側と同じ規則）。
             let use_match = state >= 7 && rep0 < pos && usable(pos - rep0 - 1, 1, rep0);
-            if LITMIX {
+            if LIT == LIT_FINE {
+                // method 3：16bit 確率（移動量 6）。節の選び方は LZMA の literal と同じ。
+                let probs = &mut m.literal[lb..lb + LIT_SIZE];
+                let mut sym = 1usize;
+                if use_match {
+                    let mut match_byte = at(own, pos - rep0 - 1) as usize;
+                    while sym < 0x100 {
+                        let match_bit = (match_byte >> 7) & 1;
+                        match_byte <<= 1;
+                        let bit = rc.bit16(&mut probs[((1 + match_bit) << 8) + sym]) as usize;
+                        sym = (sym << 1) | bit;
+                        if match_bit != bit {
+                            break;
+                        }
+                    }
+                }
+                while sym < 0x100 {
+                    sym = (sym << 1) | rc.bit16(&mut probs[sym]) as usize;
+                }
+                own.push(sym as u8);
+                state = lit_next(state);
+                continue;
+            }
+            if LIT == LIT_MIX {
                 // revision 15 の method 2：LZMA の確率と直前 byte の文脈を混合する（`LitMix` が符号化側と同じ手順で読む）。
                 let probs: &mut [u16; LIT_SIZE] = (&mut m.literal[lb..lb + LIT_SIZE])
                     .try_into()
@@ -515,16 +545,28 @@ pub struct Settings {
     pub near: bool,
     /// 距離 slot の文脈を長さ 8 区分にする（frame revision 4。near も true であること）。
     pub wide: bool,
-    /// literal の混合なし・ありの 2 つの body を 1 回の parse で同時に作る（frame revision 4。wide も true）。
-    /// false なら単一の符号器で、literal は LZMA と同じ符号になる（revision 12〜14）。
-    pub dual: bool,
+    /// 符号器の種類（`Coding`）。
+    pub coding: Coding,
+}
+
+/// encoder が 1 回の parse で作る body の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coding {
+    /// 単一の符号器で、literal は LZMA と同じ符号になる（revision 12〜14）。
+    Single,
+    /// literal の混合なし・ありの 2 つの body を同時に作る（frame revision 4。wide も true）。
+    Dual,
+    /// `Dual` に、混合なしの 16bit literal 確率の 3 つ目の body を足す（revision 16 の encoder。method 3 の body）。
+    Tri,
 }
 
 /// 1 segment の符号化結果。`plain` は literal の混合なしの body、`mix` は 2 本の符号器で書いたときの
-/// literal の混合ありの body（同じ記号列）、`literals` は segment の literal の数（診断用）。
+/// literal の混合ありの body（同じ記号列）、`fine` は 16bit literal 確率の body（revision 16 の method 3）、
+/// `literals` は segment の literal の数（混合の選択の密度の上限と診断に使う）。
 pub struct SegOut {
     pub plain: Vec<u8>,
     pub mix: Option<Vec<u8>>,
+    pub fine: Option<Vec<u8>>,
     pub literals: usize,
 }
 
@@ -541,7 +583,7 @@ pub struct Encoder<'a, F: Finder, R: Coder = RangeEnc> {
     data: &'a [u8],
     m: Model,
     rc: R,
-    /// segment の literal の数（診断用）。
+    /// segment の literal の数（混合の選択の密度の上限と診断に使う）。
     literals: usize,
     pr: Prices,
     mf: F,
@@ -605,7 +647,7 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
     pub fn with_finder(data: &'a [u8], s: &Settings, mf: F) -> Self {
         let mut e = Self {
             data,
-            m: Model::new(R::DUAL),
+            m: Model::new(R::MIX, false),
             literals: 0,
             // 出力の見込み（segment 単位で符号化するので segment 長を上限に見積もる）。
             rc: R::new(
@@ -946,7 +988,7 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
     /// 一致探索器は segment の先頭から順に呼ぶ（逐次の BT4 ではそれ以前の位置が索引済みであること）。
     pub fn encode_segment(&mut self, scope: Scope) -> SegOut {
         self.scope = scope;
-        self.m = Model::new(R::DUAL);
+        self.m = Model::new(R::MIX, false);
         self.literals = 0;
         self.state = 0;
         self.reps = [0; 4];
@@ -968,10 +1010,11 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
             self.path = path;
         }
         let rc = std::mem::replace(&mut self.rc, R::new((scope.end - scope.seg_start) / 3 + 64));
-        let (plain, mix) = rc.finish();
+        let bodies = rc.finish();
         SegOut {
-            plain,
-            mix,
+            plain: bodies.plain,
+            mix: bodies.mix,
+            fine: bodies.fine,
             literals: self.literals,
         }
     }
@@ -1544,7 +1587,7 @@ pub(super) mod sym {
         wide: bool,
         litmix: bool,
     ) -> Vec<u8> {
-        let mut m = Model::new(litmix);
+        let mut m = Model::new(litmix, false);
         let mut rc = RangeEnc::new(1024);
         let mut state = 0usize;
         let mut pos = start;

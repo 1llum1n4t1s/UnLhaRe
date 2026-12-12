@@ -24,8 +24,9 @@ name = "lhc_version_delta"
 path = "examples/lhc_version_delta.rs"
 
 [features]
-# LHC 長距離LZ（revision 15）の診断用。環境変数 LLZ_MIX_CHOICE（wave の混合の強制）と LLZ_WAVE_LOG（wave ごとの記録）を
-# 有効にする。開発の計測専用で、既定と配布物では無効。
+# LHC 長距離LZ（revision 15・16）の診断用。環境変数 LLZ_MIX_CHOICE（plain・mix・fine。wave または frame の method の
+# 強制）と LLZ_WAVE_LOG（wave ごとの記録）を有効にする。fine は revision 16 のときだけ有効で、revision 12〜15 では
+# 作成が失敗する。開発の計測専用で、既定と配布物では無効。
 llz-diag = []
 
 [dependencies]

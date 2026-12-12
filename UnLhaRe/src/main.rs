@@ -131,6 +131,10 @@ enum LhcStrategy {
     /// 文脈の長さ 8 区分を加える。作成に約 1.4GiB の codec memory（と file 自体の buffer）を使う。
     #[value(name = "long-range-mix-trial")]
     LongRangeMixTrial,
+    /// revision 16: revision 15 の符号に、literal の 16bit 確率（混合なし）の method 3 を加え、frame ごとに
+    /// method を選ぶ。作成に約 1.5GiB の codec memory（と file 自体の buffer）を使う。
+    #[value(name = "long-range-fine-trial")]
+    LongRangeFineTrial,
 }
 
 fn run(cli: Cli) -> unlhare::Result<()> {
@@ -184,6 +188,9 @@ fn run(cli: Cli) -> unlhare::Result<()> {
                         LhcStrategy::LongRangeMixTrial => {
                             unlhare::lhc::BlockStrategy::LongRangeMixTrial
                         }
+                        LhcStrategy::LongRangeFineTrial => {
+                            unlhare::lhc::BlockStrategy::LongRangeFineTrial
+                        }
                         LhcStrategy::PortfolioPpmTrial => {
                             unlhare::lhc::BlockStrategy::PortfolioPpmTrial
                         }
@@ -200,6 +207,9 @@ fn run(cli: Cli) -> unlhare::Result<()> {
                         LhcStrategy::LongRangeMixTrial => (unlhare::lhc::CODEC_MEMORY_BYTES
                             * workers)
                             .max(unlhare::lhc::LONG_RANGE_MIX_CREATE_MEMORY_BYTES),
+                        LhcStrategy::LongRangeFineTrial => (unlhare::lhc::CODEC_MEMORY_BYTES
+                            * workers)
+                            .max(unlhare::lhc::LONG_RANGE_FINE_CREATE_MEMORY_BYTES),
                         _ => unlhare::lhc::CODEC_MEMORY_BYTES * workers,
                     },
                     threads,

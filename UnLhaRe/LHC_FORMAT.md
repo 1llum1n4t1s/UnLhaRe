@@ -526,3 +526,42 @@ Windows x64、製品の Release CLI、4thread、`--no-fsync`。7-Zipは LZMA2 d8
 | english | 46,074,592 | 45,792,811 | 52,031,726 | 0.8801 | 4/25 | 1.26 | 2.45〜2.54 | 2.35〜2.46 |
 
 dblp の作成は revision 14 と同等（中央値の比1.00）。全 wave を method 1 にした書庫の展開は revision 14 と同等（english・simplewiki で0.97〜1.02）。各 frame の payload は、試作（`examples/longlz` の `--lit 1 --wide 1` と `--wide 1`）の対応する segment と byte 一致する。経緯は[設計メモ](experiments/khc/TEXT_CLASS_DESIGN_20261114.md)にある。
+
+## Archive revision 16：literal を16bit確率で符号化する長距離LZ（実験候補）
+
+Rust `BlockStrategy::LongRangeFineTrial` / CLI `--strategy long-range-fine-trial` の明示指定だけがrevision 16を作る。entryの単位・segment（4MiB）・wave・窓・参照範囲・読む順序・許可するentryの規則はrevision 15と同じで、LLZ1BLKはframe revision 5だけを受理する。revision 15（frame revision 4）とrevision 16（frame revision 5）の取り違えは、archive revision と frame revision の不一致として拒否する。revision 12〜15の出力と受理は変えない。
+
+| archive revision | LLZ1BLK frame revision | segment | 近傍距離 | slot 文脈 8 区分 | literal |
+| ---: | ---: | ---: | --- | --- | --- |
+| 15 | 4 | 4MiB | あり | あり | method で 11bit（1）か混合（2） |
+| 16 | 5 | 4MiB | あり | あり | method で 11bit（1）、混合（2）、16bit確率（3） |
+
+### frame revision 5のmethod
+
+frame header offset 10 の method は、frame revision 5 でだけ次の4値を許す（offset 11 と offset 28〜32 は予約0で、0以外は拒否する）。
+
+| method | 内容 |
+| ---: | --- |
+| 0 | 無圧縮 |
+| 1 | LZ：frame revision 4 の method 1 と同じ bit 列 |
+| 2 | LZ：frame revision 4 の method 2 と同じ bit 列 |
+| 3 | LZ：slot 文脈 8 区分あり、literal を16bit確率で符号化 |
+
+frame revision 1〜4 の method 3 以上、frame revision 5 の method 4 以上は拒否する。method は frame ごとに独立に検査する（同じ wave の frame の method が異なってもよい）。
+
+### method 3 の literal 符号
+
+literal（一致byte文脈の節を含む 0x300 節 × 文脈 8 通り、lc3）の各 bit を、節ごとの16bit確率 `p`（bit=0 の確率）で符号化する。slot 文脈・長さ・距離など literal 以外の記号の符号は method 1 と同じ11bit確率のままで、segment ごとに初期化する。
+
+- 初期値：すべての節で `p = 32768`。
+- 12bit確率への変換：`p12 = p >> 4`（範囲は 3〜4092）を `range >> 12` の分割（`bound = (range >> 12) * p12`）で使う。bit=0 なら `range = bound`、1 なら `low += bound; range -= bound`。正規化は他の符号と同じ（`range < 2^24` で1 byte 出力）。
+- 更新（移動量6）：bit=0 なら `p += (65535 - p) >> 6`、bit=1 なら `p -= p >> 6`。`p` は 63〜65472 に収まる。
+- 一致byte文脈の節（0x100〜0x2FF）も同じ16bit確率・移動量6で、節番号は method 1 と同じ `((1 + 一致bit) << 8) + 先頭からの bit 列`。
+- 混合は使わない。stretch・squash の表と重みは不要で、復号の費用は method 1 の literal に近い。
+
+### 作成（encoder の選び方、形式の規則ではない）
+
+- parse は1回で、同じ記号列を3本の range 符号器（method 1・2・3）へ同時に書く（11bit確率の更新は共有し1回だけ）。method 1 と 2 の body は revision 15 と byte 一致する。
+- frame ごとの選択規則（A）：method 2 の実効長 M と method 1 の P1、method 3 の P3 を比べ、`M < P3` かつ revision 15 の混合の規則（P1 に対し0.3%以上縮み、literal 密度の上限以内、無圧縮にならない）を満たすときだけ method 2。そうでなければ `P3 < P1` なら method 3、それ以外（同値を含む）は method 1。body が格納できない frame は無圧縮（method 0）。wave 内で method が混ざってよい。これは encoder の方針で、形式の規則ではない。
+- 診断（`llz-diag` feature）の環境変数 `LLZ_MIX_CHOICE=fine|plain|mix` で全 frame の method を 3・1・2 に固定した本物のrevision 16を作れる。
+- 作成の見積もり `LONG_RANGE_FINE_CREATE_MEMORY_BYTES` は1520MiB（revision 15 の1480MiB に3本目の body と16bit表の分を足した値）で、entry buffer（最大512MiB）と合わせて2GiB以下。

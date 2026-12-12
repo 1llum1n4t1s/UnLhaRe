@@ -70,6 +70,10 @@ pub const CREATE_MEMORY_BYTES_WIDE: u64 = (520 + 64 + 128 + 640 + 32 + 64) << 20
 /// 見込みは 4MiB 以下で、batch 4 と wave の保留 2 segment の 2 本ぶんで約 48MiB）と、混合表（`LitMix` の 128KiB と重み）、
 /// 価格表の増分を足して余裕を持たせた 1480MiB。file 自体の buffer（最大 512MiB）は別に要る。
 pub const CREATE_MEMORY_BYTES_MIX: u64 = 1480 << 20;
+/// revision 16（revision 15 に 16bit literal の 3 本目の body を加える）の見積もり：revision 15 の 1480MiB に、
+/// 3 本目の body（batch 4 と frame の保留で約 24MiB）と segment ごとの 16bit 表（12KiB）の分を足して余裕を持たせた
+/// 1520MiB（2GiB 以内）。file 自体の buffer（最大 512MiB）は別に要る。
+pub const CREATE_MEMORY_BYTES_FINE: u64 = 1520 << 20;
 /// 一致探索の深さと、先読みを打ち切る一致長（7-Zip の mx9・fb273 に当たる）。
 const CUT: u32 = 152;
 const NICE: usize = 273;
@@ -85,13 +89,18 @@ pub const FRAME_REV_3: u16 = 3;
 /// frame revision 4（archive revision 15）：frame revision 3 に literal の混合と slot 文脈の長さ 8 区分を加える。
 /// frame の配置・segment・参照範囲は frame revision 3 と同じで、header の値と body の bit 列だけが違う。
 pub const FRAME_REV_4: u16 = 4;
+/// frame revision 5（archive revision 16）：frame revision 4 に、16bit 精度の literal 確率（method 3）を加える。
+/// frame の配置・segment・参照範囲・method 1・2 の bit 列は frame revision 4 と同じ。
+pub const FRAME_REV_5: u16 = 5;
 
 /// LLZ1BLK frame の method byte（offset 10）。
 pub const METHOD_STORED: u8 = 0;
 /// LZ（literal は LZMA と同じ符号）。
 pub const METHOD_LZ: u8 = 1;
-/// LZ（literal の混合あり）。frame revision 4 だけが許す。
+/// LZ（literal の混合あり）。frame revision 4 以降が許す。
 pub const METHOD_LZ_MIX: u8 = 2;
+/// LZ（literal は混合なしの 16bit 確率、移動量 6）。frame revision 5 だけが許す。
+pub const METHOD_LZ_FINE: u8 = 3;
 
 /// archive revision ごとの LLZ1BLK の形式（frame revision・segment 長・近傍符号・混合）。
 /// segment 長は 2 の冪で、復号器の位置計算を shift と mask で行う。
@@ -100,8 +109,10 @@ pub struct Layout {
     pub frame_rev: u16,
     pub segment: usize,
     pub near: bool,
-    /// literal の混合と slot 文脈の長さ 8 区分（frame revision 4。near も true）。
+    /// literal の混合と slot 文脈の長さ 8 区分（frame revision 4 以降。near も true）。
     pub mix: bool,
+    /// 16bit literal 確率の method 3（frame revision 5。mix も true）。
+    pub fine: bool,
 }
 
 pub const LAYOUT_12: Layout = Layout {
@@ -109,24 +120,35 @@ pub const LAYOUT_12: Layout = Layout {
     segment: 1 << 20,
     near: false,
     mix: false,
+    fine: false,
 };
 pub const LAYOUT_13: Layout = Layout {
     frame_rev: FRAME_REV_2,
     segment: 1 << 20,
     near: true,
     mix: false,
+    fine: false,
 };
 pub const LAYOUT_14: Layout = Layout {
     frame_rev: FRAME_REV_3,
     segment: 4 << 20,
     near: true,
     mix: false,
+    fine: false,
 };
 pub const LAYOUT_15: Layout = Layout {
     frame_rev: FRAME_REV_4,
     segment: 4 << 20,
     near: true,
     mix: true,
+    fine: false,
+};
+pub const LAYOUT_16: Layout = Layout {
+    frame_rev: FRAME_REV_5,
+    segment: 4 << 20,
+    near: true,
+    mix: true,
+    fine: true,
 };
 
 /// archive revision に対応する形式（LLZ1BLK を持てない revision は None）。
@@ -136,6 +158,7 @@ pub fn layout_for(archive_revision: u8) -> Option<Layout> {
         13 => Some(LAYOUT_13),
         14 => Some(LAYOUT_14),
         15 => Some(LAYOUT_15),
+        16 => Some(LAYOUT_16),
         _ => None,
     }
 }
@@ -160,8 +183,15 @@ pub fn validate_frame(frame: &[u8], expected: usize, layout: Layout) -> Result<(
     if frame.len() < HEADER || frame.get(..8) != Some(&MAGIC[..]) {
         return Err("LLZ1BLK header".into());
     }
-    // frame revision 4 だけが method 2（literal の混合あり）を許す。method 3 以上はどの形式でも拒否する。
-    let max_method = if layout.mix { METHOD_LZ_MIX } else { METHOD_LZ };
+    // method 2（literal の混合あり）は frame revision 4 以降、method 3（16bit 確率）は frame revision 5 だけが許す。
+    // frame revision と method の上限は archive revision ごとに 1 対 1（revision 15 は method 3 以上を拒否する）。
+    let max_method = if layout.fine {
+        METHOD_LZ_FINE
+    } else if layout.mix {
+        METHOD_LZ_MIX
+    } else {
+        METHOD_LZ
+    };
     if u16::from_le_bytes([frame[8], frame[9]]) != layout.frame_rev
         || frame[10] > max_method
         || frame[11] != 0
@@ -269,21 +299,31 @@ fn decode_with(
         let mut own = Vec::new();
         own.try_reserve_exact(expected)
             .map_err(|_| "LLZ1BLK allocation".to_string())?;
-        // 近傍符号（frame revision 1 だけ無し）・slot 文脈 8 区分（frame revision 4）・literal の混合
-        // （frame revision 4 の method 2）で単相化した復号器を選ぶ。method 1 の経路は混合の model を持たない。
-        // validate_frame が、frame revision 4 以外の method 2 を拒否済み。
+        // 近傍符号（frame revision 1 だけ無し）・slot 文脈 8 区分（frame revision 4 以降）・literal の混合
+        // （frame revision 4・5 の method 2）・16bit literal 確率（frame revision 5 の method 3）で単相化した復号器
+        // を選ぶ。method 1 の経路は混合の model を持たない。validate_frame が、frame revision と archive revision の
+        // 対応を確かめ、混合のない revision の method 2 と、revision 16 以外の method 3 を拒否済み。
+        use codec::{LIT_FINE, LIT_LZMA, LIT_MIX};
         if layout.mix {
-            if frame[10] == METHOD_LZ_MIX {
-                codec::decode_segment::<true, true, true>(payload, base, &mut own, &scope, WINDOW)?;
-            } else {
-                codec::decode_segment::<true, true, false>(
+            match frame[10] {
+                METHOD_LZ_FINE => codec::decode_segment::<true, true, LIT_FINE>(
                     payload, base, &mut own, &scope, WINDOW,
-                )?;
+                )?,
+                METHOD_LZ_MIX => codec::decode_segment::<true, true, LIT_MIX>(
+                    payload, base, &mut own, &scope, WINDOW,
+                )?,
+                _ => codec::decode_segment::<true, true, LIT_LZMA>(
+                    payload, base, &mut own, &scope, WINDOW,
+                )?,
             }
         } else if layout.near {
-            codec::decode_segment::<true, false, false>(payload, base, &mut own, &scope, WINDOW)?;
+            codec::decode_segment::<true, false, LIT_LZMA>(
+                payload, base, &mut own, &scope, WINDOW,
+            )?;
         } else {
-            codec::decode_segment::<false, false, false>(payload, base, &mut own, &scope, WINDOW)?;
+            codec::decode_segment::<false, false, LIT_LZMA>(
+                payload, base, &mut own, &scope, WINDOW,
+            )?;
         }
         if own.len() != expected {
             return Err("LLZ1BLK decoded size".into());
@@ -324,7 +364,7 @@ pub const POOL_BUDGET: usize = 640 << 20;
 /// revision 12・13 は 4 segment（4MiB）を一度に parse し、置き場に上限を設けない。
 /// revision 14・15 は parse の batch は最大 4 segment（16MiB）で、置き場は `POOL_BUDGET` に収める。
 fn plan_for(layout: Layout, threads: usize) -> par::Plan {
-    if layout == LAYOUT_14 || layout == LAYOUT_15 {
+    if layout == LAYOUT_14 || layout == LAYOUT_15 || layout == LAYOUT_16 {
         par::Plan {
             find_unit: 1 << 20,
             batch: threads.clamp(1, 4),
@@ -358,7 +398,7 @@ pub fn encode_file(
 
 /// wave（2 segment）ごとの literal の混合の選び方。製品は `Auto`、試験と診断（環境変数 `LLZ_MIX_CHOICE`）は
 /// 他の 2 つで強制できる（内部 API）。
-// 強制の2値（AllMix・AllPlain）は試験と feature `llz-diag` の診断だけが作る。
+// 強制の値（AllMix・AllPlain・AllFine）は試験と feature `llz-diag` の診断だけが作る。
 #[cfg_attr(not(any(test, feature = "llz-diag")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MixChoice {
@@ -368,6 +408,86 @@ pub enum MixChoice {
     AllMix,
     /// すべての wave を混合なしで格納する。
     AllPlain,
+    /// すべての frame を 16bit literal 確率（method 3）で格納する（revision 16 だけ。他の revision は拒否する）。
+    AllFine,
+}
+
+/// revision 16 の frame ごとの method の選び方（encoder の方針で、形式ではない。どの method も復号できる）。
+/// `p1`・`p3`・`m` は混合なし・16bit・混合ありの body の実効長（格納できなければ生データ長）、`literals` は
+/// frame の literal の数。保守的な暫定規則：混合は、`choose_mix` の規則（P1 比 0.3% 以上縮み、literal の密度の上限）を
+/// 満たし、かつ混合が 16bit より小さいときだけ。そうでなければ速い側の小さいほう（16bit が小さければ method 3、
+/// 同じか大きければ method 1）。
+fn pick_method16(
+    choice: MixChoice,
+    raw_len: usize,
+    p1: usize,
+    p3: usize,
+    m: usize,
+    literals: usize,
+) -> u8 {
+    match choice {
+        MixChoice::AllPlain => METHOD_LZ,
+        MixChoice::AllMix => METHOD_LZ_MIX,
+        MixChoice::AllFine => METHOD_LZ_FINE,
+        MixChoice::Auto => {
+            if m < p3 && choose_mix(p1 as u64, m as u64, literals as u64, raw_len as u64) {
+                METHOD_LZ_MIX
+            } else if p3 < p1 {
+                METHOD_LZ_FINE
+            } else {
+                METHOD_LZ
+            }
+        }
+    }
+}
+
+/// revision 16 の 1 segment を frame にして sink へ渡す（frame ごとに独立に method を選ぶ）。
+fn emit_frame16(
+    data: &[u8],
+    layout: Layout,
+    choice: MixChoice,
+    k: usize,
+    out: codec::SegOut,
+    log: &mut Option<std::fs::File>,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let from = k * layout.segment;
+    let raw = &data[from..(from + layout.segment).min(data.len())];
+    let fine = out.fine.ok_or("LLZ1BLK missing the 16bit body")?;
+    let mix = out.mix.ok_or("LLZ1BLK missing the mixed body")?;
+    let (p1, p3, m) = (
+        effective_len(out.plain.len(), raw.len()),
+        effective_len(fine.len(), raw.len()),
+        effective_len(mix.len(), raw.len()),
+    );
+    #[cfg(test)]
+    TEST_WAVE_LITERALS.with(|v| v.borrow_mut().push((out.literals as u64, raw.len() as u64)));
+    let method = pick_method16(choice, raw.len(), p1, p3, m, out.literals);
+    let body = match method {
+        METHOD_LZ_MIX => mix,
+        METHOD_LZ_FINE => fine,
+        _ => out.plain,
+    };
+    let method = if (5..raw.len()).contains(&body.len()) {
+        method
+    } else {
+        METHOD_STORED
+    };
+    if let Some(file) = log.as_mut() {
+        use std::io::Write;
+        // 書き込みの失敗は診断を捨てるだけで、符号化には影響させない。
+        let _ = writeln!(
+            file,
+            "frame={k} raw={} lits={} p1={p1} p3={p3} m={m} method={method}",
+            raw.len(),
+            out.literals
+        );
+    }
+    if method == METHOD_STORED {
+        sink(&frame(METHOD_STORED, raw, raw, layout.frame_rev))
+    } else {
+        sink(&frame(method, raw, &body, layout.frame_rev))
+    }
 }
 
 /// frame に入る body の「実効長」：LZ の body として格納できる長さ（5 以上、生データ長未満）ならその長さ、
@@ -457,6 +577,8 @@ fn emit_wave(
         MixChoice::Auto => choose_mix(plain, mix, literals, raw_total),
         MixChoice::AllMix => true,
         MixChoice::AllPlain => false,
+        // revision 15 の経路には来ない（`encode_blocks_choice` が拒否する）。
+        MixChoice::AllFine => false,
     };
     if let Some(file) = log.as_mut() {
         use std::io::Write;
@@ -502,18 +624,29 @@ fn encode_blocks_with(
     plan: &par::Plan,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<par::Stats, String> {
-    // 診断用：cargo feature `llz-diag` を有効にしたビルドだけ、環境変数 `LLZ_MIX_CHOICE`（`plain`・`mix`）で
-    // wave ごとの選択を強制して書庫を作れる（混合なしの経路と revision 14 の展開速度の比較などに使う）。
+    // 診断用：cargo feature `llz-diag` を有効にしたビルドだけ、環境変数 `LLZ_MIX_CHOICE`（`plain`・`mix`・`fine`）で
+    // wave（revision 16 は frame）ごとの選択を強制して書庫を作れる。`fine` は revision 16 のときだけ有効で、
+    // revision 12〜15 では作成が失敗する（混合なしの経路と revision 14 の展開速度の比較などに使う）。
     // 既定のビルドでは環境変数を読まず、常に自動で選ぶ（ライブラリの出力が利用側の環境で変わらないようにする）。
     #[cfg(feature = "llz-diag")]
     let choice = match std::env::var("LLZ_MIX_CHOICE").as_deref() {
         Ok("plain") => MixChoice::AllPlain,
         Ok("mix") => MixChoice::AllMix,
+        Ok("fine") => MixChoice::AllFine,
         _ => MixChoice::Auto,
     };
     #[cfg(not(feature = "llz-diag"))]
     let choice = MixChoice::Auto;
     encode_blocks_choice(data, threads, layout, plan, choice, sink)
+}
+
+/// 混合を使う形式の符号器の種類（revision 16 は 16bit literal の body も同時に作る 3 本、revision 15 は 2 本）。
+fn mix_coding(layout: Layout) -> codec::Coding {
+    if layout.fine {
+        codec::Coding::Tri
+    } else {
+        codec::Coding::Dual
+    }
 }
 
 /// `encode_blocks_with` と同じで、wave ごとの混合の選び方を指定できる（`layout.mix` の形式だけが選べる）。
@@ -525,8 +658,14 @@ fn encode_blocks_choice(
     choice: MixChoice,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<par::Stats, String> {
-    if !matches!(layout, LAYOUT_12 | LAYOUT_13 | LAYOUT_14 | LAYOUT_15) {
+    if !matches!(
+        layout,
+        LAYOUT_12 | LAYOUT_13 | LAYOUT_14 | LAYOUT_15 | LAYOUT_16
+    ) {
         return Err("LLZ1BLK unknown layout".into());
+    }
+    if choice == MixChoice::AllFine && !layout.fine {
+        return Err("LLZ1BLK fine choice needs revision 16".into());
     }
     if data.len() >= u32::MAX as usize {
         return Err("LLZ1BLK entry exceeds 4GiB".into());
@@ -541,7 +680,11 @@ fn encode_blocks_choice(
         wave: WAVE,
         near: layout.near,
         wide: layout.mix,
-        dual: layout.mix,
+        coding: if layout.mix {
+            mix_coding(layout)
+        } else {
+            codec::Coding::Single
+        },
     };
     let mut emitted = 0usize;
     // wave の最初の segment を、次の segment（または最後）が来るまで保留する（混合の選択は wave 単位）。
@@ -560,6 +703,10 @@ fn encode_blocks_choice(
             } else {
                 sink(&frame(METHOD_STORED, raw, raw, layout.frame_rev))
             };
+        }
+        if layout.fine {
+            // revision 16 は frame ごとに独立に method を選ぶので wave で保留しない。
+            return emit_frame16(data, layout, choice, k, out, &mut log, sink);
         }
         held.push((k, out));
         // wave が揃った、または最後の segment（segment が奇数個なら最後の wave は 1 segment だけ）。
@@ -607,6 +754,8 @@ mod tests {
     const REV4_ALLMIX_GOLDEN: (usize, u32) = (896300, 0x7803_7fdd);
     const REV4_ALLPLAIN_GOLDEN: (usize, u32) = (896490, 0x87c2_42a6);
     const REV4_AUTO_GOLDEN: (usize, u32) = (896490, 0x87c2_42a6);
+    /// 同じ入力を revision 16 で全 frame method 3 に強制した frame の基準（連結した長さと CRC32）。
+    const REV5_ALLFINE_GOLDEN: (usize, u32) = (896503, 523578658);
 
     /// frame revision から形式を引く（試験の短縮）。
     fn lay(frame_rev: u16) -> Layout {
@@ -614,6 +763,7 @@ mod tests {
             1 => LAYOUT_12,
             2 => LAYOUT_13,
             3 => LAYOUT_14,
+            5 => LAYOUT_16,
             _ => LAYOUT_15,
         }
     }
@@ -816,7 +966,8 @@ mod tests {
         assert_eq!(layout_for(14), Some(LAYOUT_14));
         assert_eq!(layout_for(11), None);
         assert_eq!(layout_for(15), Some(LAYOUT_15));
-        assert_eq!(layout_for(16), None);
+        assert_eq!(layout_for(16), Some(LAYOUT_16));
+        assert_eq!(layout_for(17), None);
 
         let data = jittered((1 << 20) + 5000);
         let rev1 = encode_blocks(&data, 1, lay(FRAME_REV_1)).unwrap();
@@ -1113,12 +1264,12 @@ mod tests {
             start: 0,
         };
         let mut own = Vec::new();
-        let e = codec::decode_segment::<true, false, false>(&body, &base, &mut own, &scope, 4096)
+        let e = codec::decode_segment::<true, false, 0>(&body, &base, &mut own, &scope, 4096)
             .unwrap_err();
         assert!(e.contains("outside the segment scope or window"), "{e}");
         // 窓を広げれば同じ記号列は窓の理由では拒否されない（窓の検査が効いていること）。
         let mut own = Vec::new();
-        let e = codec::decode_segment::<true, false, false>(&body, &base, &mut own, &scope, 8192);
+        let e = codec::decode_segment::<true, false, 0>(&body, &base, &mut own, &scope, 8192);
         assert!(
             !matches!(e, Err(m) if m.contains("outside the segment scope or window")),
             "{e:?}"
@@ -1184,18 +1335,17 @@ mod tests {
             start: 0,
         };
         let mut own = Vec::new();
-        codec::decode_segment::<true, false, false>(&body, &base, &mut own, &scope, WINDOW)
-            .unwrap();
+        codec::decode_segment::<true, false, 0>(&body, &base, &mut own, &scope, WINDOW).unwrap();
         assert_eq!(own, want);
         // frame revision 4 の method 1（slot 文脈 8 区分）・method 2（さらに literal の混合）でも、emitter と
         // 復号器は同じ記号列に戻る。
         let body = emit_symbols(&syms, 0, true, true, false);
         let mut own = Vec::new();
-        codec::decode_segment::<true, true, false>(&body, &base, &mut own, &scope, WINDOW).unwrap();
+        codec::decode_segment::<true, true, 0>(&body, &base, &mut own, &scope, WINDOW).unwrap();
         assert_eq!(own, want);
         let body = emit_symbols(&syms, 0, true, true, true);
         let mut own = Vec::new();
-        codec::decode_segment::<true, true, true>(&body, &base, &mut own, &scope, WINDOW).unwrap();
+        codec::decode_segment::<true, true, 1>(&body, &base, &mut own, &scope, WINDOW).unwrap();
         assert_eq!(own, want);
     }
 
@@ -1421,7 +1571,7 @@ mod tests {
             wave: WAVE,
             near: true,
             wide: false,
-            dual: false,
+            coding: codec::Coding::Single,
         };
         let mut out = Vec::new();
         let stats = par::encode_bodies(data, &settings, plan, threads, &mut |k, b| {
@@ -1442,6 +1592,25 @@ mod tests {
         threads: usize,
         plan: &par::Plan,
     ) -> Result<(Vec<DualBody>, par::Stats), String> {
+        let (all, stats) = coded_bodies(data, threads, plan, codec::Coding::Dual)?;
+        let out = all
+            .into_iter()
+            .map(|(p, m, f)| {
+                assert!(f.is_none(), "dual coder has no fine body");
+                (p, m)
+            })
+            .collect();
+        Ok((out, stats))
+    }
+
+    /// 混合ありの符号器の body（混合なし・あり・16bit の診断用）を集める。
+    #[allow(clippy::type_complexity)]
+    fn coded_bodies(
+        data: &[u8],
+        threads: usize,
+        plan: &par::Plan,
+        coding: codec::Coding,
+    ) -> Result<(Vec<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)>, par::Stats), String> {
         let settings = codec::Settings {
             window: 256 << 10,
             cut: CUT,
@@ -1450,15 +1619,53 @@ mod tests {
             wave: WAVE,
             near: true,
             wide: true,
-            dual: true,
+            coding,
         };
         let mut out = Vec::new();
         let stats = par::encode_bodies(data, &settings, plan, threads, &mut |k, b| {
             assert_eq!(k, out.len(), "bodies must arrive in segment order");
-            out.push((b.plain, b.mix.expect("dual coder has a mixed body")));
+            out.push((
+                b.plain,
+                b.mix.expect("a mixing coder has a mixed body"),
+                b.fine,
+            ));
             Ok(())
         })?;
         Ok((out, stats))
+    }
+
+    /// 診断用の 3 本目の符号器：plain・mix の body は `Dual` の body と thread 数・plan によらず byte 一致し、
+    /// fine の body は plan によらず同じで、plain と違う segment がある。
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "多数の符号化を繰り返すため debug では遅い。release で実行する"
+    )]
+    fn llz_tri_bodies_match_dual_and_do_not_depend_on_plan() {
+        let data = sample((1 << 20) + 4321);
+        let unlimited = par::Plan {
+            find_unit: 16 << 10,
+            batch: 4,
+            pool_budget: usize::MAX,
+            chunk_matches: 1024,
+        };
+        let (dual, _) = dual_bodies(&data, 4, &unlimited).unwrap();
+        let (tri, _) = coded_bodies(&data, 4, &unlimited, codec::Coding::Tri).unwrap();
+        assert_eq!(tri.len(), dual.len());
+        for (k, (t, d)) in tri.iter().zip(&dual).enumerate() {
+            assert_eq!((&t.0, &t.1), (&d.0, &d.1), "segment {k}");
+            assert!(t.2.is_some(), "segment {k} has a fine body");
+        }
+        assert!(tri.iter().any(|t| t.2.as_ref() != Some(&t.0)));
+        for (unit, batch, threads) in [(64 << 10, 1, 1), (32 << 10, 2, 2), (16 << 10, 3, 3)] {
+            let plan = par::Plan {
+                find_unit: unit,
+                batch,
+                ..unlimited
+            };
+            let (got, _) = coded_bodies(&data, threads, &plan, codec::Coding::Tri).unwrap();
+            assert_eq!(got, tri, "unit {unit} batch {batch} threads {threads}");
+        }
     }
 
     /// 2 本の符号器の body は、単相の符号器（slot 8 区分・混合なし）の body と、thread 数・batch・探索単位・
@@ -1842,6 +2049,314 @@ mod tests {
         }
     }
 
+    /// frame revision 5（archive revision 16）の形式：frame revision と method の組み合わせ・予約・長さの規則。
+    #[test]
+    fn llz_rev16_frame_revision_and_method_boundaries() {
+        assert_eq!(layout_for(16), Some(LAYOUT_16));
+        assert_eq!(layout_for(17), None);
+        let (l15, l16) = (LAYOUT_15, LAYOUT_16);
+        assert_eq!(l16.segment, l15.segment);
+        assert!(l16.near && l16.mix && l16.fine && !l15.fine);
+        let raw = vec![0u8; 1000];
+        let body = [0u8; 100];
+        // revision 16：method 0〜3 を許し、method 4 以上は拒否する。LZ の canonical は revision 15 と同じ。
+        for method in [METHOD_LZ, METHOD_LZ_MIX, METHOD_LZ_FINE] {
+            assert!(
+                validate_frame(&frame(method, &raw, &body, FRAME_REV_5), 1000, LAYOUT_16).is_ok()
+            );
+            assert!(
+                validate_frame(
+                    &frame(method, &raw, &[1, 2, 3], FRAME_REV_5),
+                    1000,
+                    LAYOUT_16
+                )
+                .is_err()
+            );
+            assert!(
+                validate_frame(&frame(method, &raw, &raw, FRAME_REV_5), 1000, LAYOUT_16).is_err()
+            );
+        }
+        assert!(
+            validate_frame(
+                &frame(METHOD_STORED, &raw, &raw, FRAME_REV_5),
+                1000,
+                LAYOUT_16
+            )
+            .is_ok()
+        );
+        for method in [4u8, 5, 255] {
+            assert!(
+                validate_frame(&frame(method, &raw, &body, FRAME_REV_5), 1000, LAYOUT_16).is_err()
+            );
+        }
+        // frame revision の取り違え：4 と 5 は互いに受け入れず、revision 15 は method 3 を拒否したまま。
+        for method in [METHOD_STORED, METHOD_LZ, METHOD_LZ_MIX] {
+            let (r, b) = if method == METHOD_STORED {
+                (&raw[..], &raw[..])
+            } else {
+                (&raw[..], &body[..])
+            };
+            assert!(validate_frame(&frame(method, r, b, FRAME_REV_5), 1000, LAYOUT_15).is_err());
+            assert!(validate_frame(&frame(method, r, b, FRAME_REV_4), 1000, LAYOUT_16).is_err());
+            for layout in [LAYOUT_12, LAYOUT_13, LAYOUT_14] {
+                assert!(validate_frame(&frame(method, r, b, FRAME_REV_5), 1000, layout).is_err());
+            }
+        }
+        assert!(
+            validate_frame(
+                &frame(METHOD_LZ_FINE, &raw, &body, FRAME_REV_4),
+                1000,
+                LAYOUT_15
+            )
+            .is_err(),
+            "revision 15 rejects method 3"
+        );
+        assert!(
+            validate_frame(
+                &frame(METHOD_LZ_FINE, &raw, &body, FRAME_REV_5),
+                1000,
+                LAYOUT_15
+            )
+            .is_err()
+        );
+        // 予約（offset 11 と 28..32）は 0 だけ。wire CRC を付け直しても拒否する。
+        let good = frame(METHOD_LZ_FINE, &raw, &body, FRAME_REV_5);
+        for at in [11usize, 28, 29, 30, 31] {
+            let mut bad = good.clone();
+            bad[at] = 1;
+            reseal(&mut bad);
+            assert!(
+                validate_frame(&bad, 1000, LAYOUT_16).is_err(),
+                "reserved {at}"
+            );
+        }
+        // 長さの規則は revision 15 と同じ（端数の segment は可、期待値と違う長さ・segment 超過・空は不可）。
+        let seg = LAYOUT_16.segment;
+        let full = vec![5u8; seg];
+        let stored = frame(METHOD_STORED, &full, &full, FRAME_REV_5);
+        assert!(validate_frame(&stored, seg, LAYOUT_16).is_ok());
+        assert!(validate_frame(&stored, 1 << 20, LAYOUT_16).is_err());
+        let over = vec![5u8; seg + 1];
+        assert!(
+            validate_frame(
+                &frame(METHOD_STORED, &over, &over, FRAME_REV_5),
+                seg + 1,
+                LAYOUT_16
+            )
+            .is_err()
+        );
+        assert!(
+            validate_frame(&frame(METHOD_STORED, &[], &[], FRAME_REV_5), 0, LAYOUT_16).is_err()
+        );
+        // 未知の frame revision（6）は書き手も読み手も拒否する。
+        let unknown = Layout {
+            frame_rev: 6,
+            ..LAYOUT_16
+        };
+        assert!(encode_blocks(&[0u8; 8], 1, unknown).is_err());
+        assert!(validate_frame(&stored, seg, unknown).is_err());
+        // revision 15 の形式で 16bit の選択（AllFine）を強制する経路は拒否する。
+        assert!(encode_choice(&[0u8; 8], 1, LAYOUT_15, MixChoice::AllFine).is_err());
+    }
+
+    /// revision 16 の小さな入力（空・1 byte・短い入力）：どの選択でも往復し、短いものは無圧縮になる。
+    #[test]
+    fn llz_rev16_small_inputs_round_trip() {
+        for len in [0usize, 1, 2, 5, 100, 5000] {
+            let data = sample(len);
+            for choice in [
+                MixChoice::Auto,
+                MixChoice::AllPlain,
+                MixChoice::AllMix,
+                MixChoice::AllFine,
+            ] {
+                let frames = encode_choice(&data, 1, LAYOUT_16, choice).unwrap();
+                assert_eq!(frames.len(), len.div_ceil(LAYOUT_16.segment));
+                assert_eq!(decode_all(&frames, len, FRAME_REV_5).unwrap(), data);
+                for f in &frames {
+                    assert_eq!(&f[8..10], &FRAME_REV_5.to_le_bytes());
+                }
+            }
+        }
+        let one = encode_choice(&[7u8], 1, LAYOUT_16, MixChoice::AllFine).unwrap();
+        assert_eq!(one[0][10], METHOD_STORED);
+    }
+
+    /// method 3 の壊れた payload は panic せずに誤りで拒否する（bit 反転・切り詰め・全 0・全 0xFF）。
+    #[test]
+    fn llz_rev16_corrupted_fine_payloads_do_not_panic() {
+        // literal の多い入力で、16bit の確率（一致byte文脈も）を使う payload を作る。
+        let data = literal_heavy(300_000, 0x2468_1357);
+        let frames = encode_choice(&data, 1, LAYOUT_16, MixChoice::AllFine).unwrap();
+        assert_eq!(frames[0][10], METHOD_LZ_FINE);
+        assert_eq!(
+            decode_frame(&frames[0], data.len(), 0, &[], 0, LAYOUT_16).unwrap(),
+            data
+        );
+        let payload = &frames[0][HEADER..];
+        let mut rejected = 0;
+        let mut x = 0x9e37_79b9u32;
+        for _ in 0..200 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let mut bad = payload.to_vec();
+            let at = x as usize % bad.len();
+            bad[at] ^= 1 << (x >> 29);
+            let f = frame(METHOD_LZ_FINE, &data, &bad, FRAME_REV_5);
+            if decode_frame(&f, data.len(), 0, &[], 0, LAYOUT_16).is_err() {
+                rejected += 1;
+            }
+        }
+        assert!(rejected > 150, "{rejected}");
+        for n in [5usize, 6, 100, payload.len() / 2, payload.len() - 1] {
+            let f = frame(METHOD_LZ_FINE, &data, &payload[..n], FRAME_REV_5);
+            assert!(decode_frame(&f, data.len(), 0, &[], 0, LAYOUT_16).is_err());
+        }
+        for fill in [0x00u8, 0xFF, 0x55] {
+            let mut junk = vec![fill; 4000];
+            junk[0] = 0;
+            let f = frame(METHOD_LZ_FINE, &data, &junk, FRAME_REV_5);
+            assert!(decode_frame(&f, data.len(), 0, &[], 0, LAYOUT_16).is_err());
+        }
+        // method を 1・2・3 で取り違えた frame は、構造は正しいので復号まで進み、誤りで拒否する。
+        for other in [METHOD_LZ, METHOD_LZ_MIX] {
+            let mut swapped = frames[0].clone();
+            swapped[10] = other;
+            reseal(&mut swapped);
+            assert!(validate_frame(&swapped, data.len(), LAYOUT_16).is_ok());
+            assert!(decode_frame(&swapped, data.len(), 0, &[], 0, LAYOUT_16).is_err());
+        }
+    }
+
+    /// revision 16 の往復（複数 segment・segment 境界）：forced の plain・mix は revision 15 の frame と payload が
+    /// byte 一致し、fine の frame は往復する。自動は frame ごとの規則（`pick_method16`）どおりに method を選び、
+    /// thread 数で byte が変わらない。
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "9MiB を 4MiB segment で符号化するため debug では遅い。release で実行する"
+    )]
+    fn llz_rev16_forced_modes_match_revision_15_and_auto_picks_per_frame() {
+        let data = sample((9 << 20) + 12_345);
+        let plain16 = encode_choice(&data, 1, LAYOUT_16, MixChoice::AllPlain).unwrap();
+        let mix16 = encode_choice(&data, 1, LAYOUT_16, MixChoice::AllMix).unwrap();
+        let fine16 = encode_choice(&data, 1, LAYOUT_16, MixChoice::AllFine).unwrap();
+        TEST_WAVE_LITERALS.with(|v| v.borrow_mut().clear());
+        let auto16 = encode_blocks(&data, 1, LAYOUT_16).unwrap();
+        let lits = TEST_WAVE_LITERALS.with(|v| v.take());
+        let plain15 = encode_choice(&data, 1, LAYOUT_15, MixChoice::AllPlain).unwrap();
+        let mix15 = encode_choice(&data, 1, LAYOUT_15, MixChoice::AllMix).unwrap();
+        for frames in [&plain16, &mix16, &fine16, &auto16] {
+            assert_eq!(frames.len(), 3, "4MiB + 4MiB + the tail");
+            for f in frames.iter() {
+                assert_eq!(&f[8..10], &FRAME_REV_5.to_le_bytes());
+            }
+            assert_eq!(decode_all(frames, data.len(), FRAME_REV_5).unwrap(), data);
+        }
+        // forced plain・mix は revision 15 と payload が一致する（header の frame revision と wire CRC だけが違う）。
+        for (k, (a, b)) in plain16.iter().zip(&plain15).enumerate() {
+            assert_eq!(a[10], METHOD_LZ);
+            assert_eq!(a[HEADER..], b[HEADER..], "plain segment {k}");
+        }
+        for (k, (a, b)) in mix16.iter().zip(&mix15).enumerate() {
+            assert_eq!(a[10], METHOD_LZ_MIX);
+            assert_eq!(a[HEADER..], b[HEADER..], "mix segment {k}");
+        }
+        let mix_payloads: Vec<u8> = mix16
+            .iter()
+            .flat_map(|f| f[HEADER..].iter().copied())
+            .collect();
+        assert_eq!(crc32(&mix_payloads), REV4_MIX_PAYLOAD_CRC);
+        for f in &fine16 {
+            assert_eq!(f[10], METHOD_LZ_FINE);
+        }
+        assert_eq!(golden(&fine16), REV5_ALLFINE_GOLDEN);
+        // 自動：frame ごとに規則どおり（frame は選んだ強制と byte 一致する）。
+        assert_eq!(lits.len(), 3);
+        for k in 0..3 {
+            let (p1, p3, m) = (
+                frame_effective_len(&plain16[k]) as usize,
+                frame_effective_len(&fine16[k]) as usize,
+                frame_effective_len(&mix16[k]) as usize,
+            );
+            let raw = lits[k].1 as usize;
+            let want = pick_method16(MixChoice::Auto, raw, p1, p3, m, lits[k].0 as usize);
+            let source = match want {
+                METHOD_LZ_MIX => &mix16[k],
+                METHOD_LZ_FINE => &fine16[k],
+                _ => &plain16[k],
+            };
+            assert_eq!(&auto16[k], source, "segment {k} (P1 {p1}, P3 {p3}, M {m})");
+        }
+        // thread 数（batch は min(thread, 4)）で frame の byte が変わらない。
+        for threads in [3usize, 4] {
+            assert_eq!(encode_blocks(&data, threads, LAYOUT_16).unwrap(), auto16);
+            assert_eq!(
+                encode_choice(&data, threads, LAYOUT_16, MixChoice::AllFine).unwrap(),
+                fine16
+            );
+        }
+        // 同じ wave の 2 つ目は wave 開始（先頭）までの履歴だけで復号でき、frame ごとに method が違ってもよい。
+        let raw = decode_frame(&fine16[1], LAYOUT_16.segment, 1, &[], 0, LAYOUT_16).unwrap();
+        assert_eq!(raw, data[LAYOUT_16.segment..2 * LAYOUT_16.segment]);
+        // 次の wave（segment 2）は前の wave の 2 segment を履歴として、segment の列でも slice でも同じに復号する。
+        let blocks: Vec<&[u8]> = data[..2 * LAYOUT_16.segment]
+            .chunks(LAYOUT_16.segment)
+            .collect();
+        let tail = data.len() - 2 * LAYOUT_16.segment;
+        let raw = decode_frame_blocks(&fine16[2], tail, 2, &blocks, 0, LAYOUT_16).unwrap();
+        assert_eq!(raw, data[2 * LAYOUT_16.segment..]);
+        // method を入れ替えた frame（wire CRC は付け直す）は誤りで拒否する。
+        for (frames, other) in [
+            (&fine16, METHOD_LZ),
+            (&fine16, METHOD_LZ_MIX),
+            (&plain16, METHOD_LZ_FINE),
+            (&mix16, METHOD_LZ_FINE),
+        ] {
+            let mut swapped = frames[0].clone();
+            swapped[10] = other;
+            reseal(&mut swapped);
+            assert!(decode_frame(&swapped, LAYOUT_16.segment, 0, &[], 0, LAYOUT_16).is_err());
+        }
+    }
+
+    /// revision 16 の segment 境界（4MiB-1・4MiB・4MiB+1）と、literal ばかりの入力（一致byte文脈も働く）の往復。
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "4MiB の segment を符号化するため debug では遅い。release で実行する"
+    )]
+    fn llz_rev16_segment_boundaries_and_literal_heavy_round_trip() {
+        let seg = LAYOUT_16.segment;
+        let base = sample(seg + 1);
+        for len in [seg - 1, seg, seg + 1] {
+            let data = &base[..len];
+            for choice in [MixChoice::Auto, MixChoice::AllFine, MixChoice::AllMix] {
+                let frames = encode_choice(data, 2, LAYOUT_16, choice).unwrap();
+                assert_eq!(frames.len(), len.div_ceil(seg));
+                assert_eq!(decode_all(&frames, len, FRAME_REV_5).unwrap(), data);
+            }
+        }
+        let data = literal_heavy(5 << 20, 0x0f1e_2d3c);
+        let fine = encode_choice(&data, 3, LAYOUT_16, MixChoice::AllFine).unwrap();
+        assert_eq!(decode_all(&fine, data.len(), FRAME_REV_5).unwrap(), data);
+        let auto = encode_blocks(&data, 1, LAYOUT_16).unwrap();
+        assert_eq!(decode_all(&auto, data.len(), FRAME_REV_5).unwrap(), data);
+        // literal ばかりの入力では、16bit の確率のほうが混合なしより小さい。
+        let plain = encode_choice(&data, 1, LAYOUT_16, MixChoice::AllPlain).unwrap();
+        let sum = |frames: &[Vec<u8>]| frames.iter().map(|f| frame_effective_len(f)).sum::<u64>();
+        assert!(sum(&fine) < sum(&plain), "{} {}", sum(&fine), sum(&plain));
+        // 乱数は 3 本とも格納できず、全 frame が無圧縮になる。
+        let noise = random_bytes(seg + 777, 5);
+        let frames = encode_blocks(&noise, 1, LAYOUT_16).unwrap();
+        assert!(frames.iter().all(|f| f[10] == METHOD_STORED));
+        assert_eq!(
+            decode_all(&frames, noise.len(), FRAME_REV_5).unwrap(),
+            noise
+        );
+    }
+
     /// wave の選択の端の場合：literal が少なく混合で縮む wave は混合、長い一致ばかりの wave と literal ばかりの
     /// wave は混合なし（method が 2 と 1 の両方が現れる）。segment が奇数個で最後の wave が 1 segment、wave の片方が無圧縮のときも、frame は
     /// 強制した結果の wave 単位の組み合わせと byte 一致し、復号で元に戻る。
@@ -1916,5 +2431,45 @@ mod tests {
             decode_all(&auto_stored, stored_first.len(), FRAME_REV_4).unwrap(),
             stored_first
         );
+    }
+
+    /// revision 16 の規則 A（`pick_method16`）の各枝を、値を組み立てて直接確かめる（raw は 1000 byte）。
+    #[test]
+    fn pick_method16_covers_every_branch() {
+        let auto = |p1, p3, m, literals| pick_method16(MixChoice::Auto, 1000, p1, p3, m, literals);
+        // 混合が 16bit より小さく、0.3% 以上縮み、literal 密度が上限（raw の 1/8）以下：method 2。
+        assert_eq!(auto(800, 790, 700, 100), METHOD_LZ_MIX);
+        assert_eq!(auto(800, 790, 700, 125), METHOD_LZ_MIX, "density = 1/8");
+        // 密度の上限を超えると混合は退けられ、16bit が小さければ method 3、同じか大きければ method 1。
+        assert_eq!(auto(800, 790, 700, 126), METHOD_LZ_FINE);
+        assert_eq!(auto(800, 800, 700, 126), METHOD_LZ);
+        assert_eq!(auto(800, 810, 700, 126), METHOD_LZ);
+        // 混合が 16bit 以上なら混合しない（同値を含む）。
+        assert_eq!(auto(800, 700, 700, 100), METHOD_LZ_FINE);
+        assert_eq!(auto(800, 700, 750, 100), METHOD_LZ_FINE);
+        assert_eq!(auto(800, 800, 800, 100), METHOD_LZ);
+        // 混合の縮みが 0.3% に届かないと混合しない。
+        assert_eq!(auto(800, 800, 798, 100), METHOD_LZ, "0.25% shrink");
+        assert_eq!(auto(800, 790, 798, 100), METHOD_LZ_FINE);
+        assert_eq!(auto(1000, 1000, 997, 100), METHOD_LZ_MIX, "0.3% shrink");
+        // P3 == P1 は method 1、P3 < P1 は method 3、P3 > P1 は method 1。
+        assert_eq!(auto(800, 800, 900, 100), METHOD_LZ);
+        assert_eq!(auto(800, 799, 900, 100), METHOD_LZ_FINE);
+        assert_eq!(auto(800, 801, 900, 100), METHOD_LZ);
+        // 格納できない body の実効長は生データ長：3 本とも格納できなければ method 1（frame は無圧縮になる）。
+        assert_eq!(auto(1000, 1000, 1000, 0), METHOD_LZ);
+        // 16bit だけ格納できれば method 3、混合だけ格納できれば method 2。
+        assert_eq!(auto(1000, 900, 1000, 0), METHOD_LZ_FINE);
+        assert_eq!(auto(1000, 1000, 900, 100), METHOD_LZ_MIX);
+        assert_eq!(auto(1000, 1000, 900, 200), METHOD_LZ);
+        // 強制の選択は値によらない。
+        for (choice, expected) in [
+            (MixChoice::AllPlain, METHOD_LZ),
+            (MixChoice::AllMix, METHOD_LZ_MIX),
+            (MixChoice::AllFine, METHOD_LZ_FINE),
+        ] {
+            assert_eq!(pick_method16(choice, 1000, 800, 790, 700, 100), expected);
+            assert_eq!(pick_method16(choice, 1000, 1000, 1000, 1000, 900), expected);
+        }
     }
 }

@@ -9,4 +9,4 @@
 - **revision 2〜8**（`HybridTrial`/`BinaryAdaptive`、`RecordTrial`、`Gather32Trial`、`Delta16Trial`、`RecordAdaptiveTrial`）: 有界LZ・KRS record・gather32・delta16・class適応CDFの試行。詳細と検証状況は[ブロック単位試行](lhc-block-trial-revisions.md)。
 - **KCS1 encoder**: 因果Voter走査の有界記録を再生してframeを作る。wireと順位は不変。[空間符号化encoder](lhc-spatial-encoder.md)。
 - **revision 11**（`PortfolioPpmTrial`）: revision 10の4候補にPPMII完全frame `LPM1BLK`を加え、厳密に短い場合だけ採用する。[PPMII候補](lhc-portfolio-ppm.md)。
-- **revision 12〜15**（`LongRangeTrial`〜`LongRangeMixTrial`）: 8MiB以上のentryを長距離LZ `LLZ1BLK`で格納し、近傍符号・4MiB segment・literal混合を段階的に加える。[長距離LZ](lhc-long-range-lz.md)。
+- **revision 12〜16**（`LongRangeTrial`〜`LongRangeFineTrial`）: 8MiB以上のentryを長距離LZ `LLZ1BLK`で格納し、近傍符号・4MiB segment・literal混合・16bit確率のliteralを段階的に加える。[長距離LZ](lhc-long-range-lz.md)。

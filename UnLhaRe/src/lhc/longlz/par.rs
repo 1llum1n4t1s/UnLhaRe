@@ -26,12 +26,12 @@ use std::sync::{
     atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
-use super::codec::{Encoder, SegOut, Settings, segment_scope};
+use super::codec::{Coding, Encoder, SegOut, Settings, segment_scope};
 use super::mf::{
     FastMod, Finder, HASH3_BITS, MAX_LEN, MUL, Match, Scope, common, hash_bits_for, is_run_inside,
     run_match,
 };
-use super::rc::{Coder, DualEnc, RangeEnc};
+use super::rc::{Coder, DualEnc, RangeEnc, TriEnc};
 
 /// 全 thread で共有する木と 4byte hash の先頭。
 struct Shared {
@@ -639,10 +639,11 @@ pub fn encode_bodies(
     sink: &mut dyn FnMut(usize, SegOut) -> Result<(), String>,
 ) -> Result<Stats, String> {
     // revision 15 は混合なし・ありの 2 本の符号器で同時に書く。それ以外は単一の符号器（従来と同じ code）。
-    if s.dual {
-        encode_bodies_with::<DualEnc>(data, s, plan, threads, sink)
-    } else {
-        encode_bodies_with::<RangeEnc>(data, s, plan, threads, sink)
+    // 診断（`Coding::Tri`）は、さらに混合なしの 16bit literal 確率の body を足す。
+    match s.coding {
+        Coding::Single => encode_bodies_with::<RangeEnc>(data, s, plan, threads, sink),
+        Coding::Dual => encode_bodies_with::<DualEnc>(data, s, plan, threads, sink),
+        Coding::Tri => encode_bodies_with::<TriEnc>(data, s, plan, threads, sink),
     }
 }
 
