@@ -1,6 +1,6 @@
 # 変更履歴
 
-## 未リリース
+## 1.0.1 - 2026-12-13
 
 ### 修正
 
@@ -15,6 +15,7 @@
 ### 変更
 
 - 開発中の関連回帰向けに、代表軸だけを比較する `test.ps1 -Profile Quick` を追加しました。
+- 配布先を Cloudflare R2（`https://unlhare.kagayoi.com/unlha32re/<版>/`）に一本化し、署名済み ZIP を配信する `scripts/publish-r2.ps1` を追加しました。GitHub Release とタグは使いません。
 
 ## 1.0.0 - 2026-09-17
 
