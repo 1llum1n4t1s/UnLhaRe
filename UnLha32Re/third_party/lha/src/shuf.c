@@ -108,6 +108,11 @@ read_tree_c( /*void*/ )
             c_len[i] = 0;
         if (++i == 3 && c_len[0] == 1 && c_len[1] == 1 && c_len[2] == 1) {
             c = getbits(CBIT);
+            if (c >= N1) {
+                /* 9 bit の値は 286 以上になり得る。古い木を延々とたどらないよう拒否する。 */
+                error("Invalid Huffman code");
+                exit(1);
+            }
             for (i = 0; i < N1; i++)
                 c_len[i] = 0;
             for (i = 0; i < 4096; i++)
