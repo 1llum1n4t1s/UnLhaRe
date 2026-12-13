@@ -116,7 +116,7 @@ enum LhcStrategy {
     #[value(name = "portfolio-trial")]
     PortfolioTrial,
     PortfolioPpmTrial,
-    /// revision 12: 8MiB 以上の file を長距離LZ（同じ file の過去 64MiB を参照）で格納する。
+    /// revision 12: 8MiB 以上の file を長距離LZ（同じ file の過去 64MiB を参照。revision 17 は 128MiB）で格納する。
     /// 大きな file の作成に約 1.2GiB の codec memory（と file 自体の buffer）を使う。
     LongRangeTrial,
     /// revision 13: revision 12 の長距離LZに、距離を直前の rep 距離との差で書く近傍符号を加える。
@@ -135,6 +135,10 @@ enum LhcStrategy {
     /// method を選ぶ。作成に約 1.5GiB の codec memory（と file 自体の buffer）を使う。
     #[value(name = "long-range-fine-trial")]
     LongRangeFineTrial,
+    /// revision 17: revision 16 と同じ符号で、参照できる窓を 128MiB に広げる。作成に最大約 1.9GiB の codec memory
+    /// （entry 長に応じて絞り、file 自体の buffer を含めて 2GiB 以内）を使う。
+    #[value(name = "long-range-far-trial")]
+    LongRangeFarTrial,
 }
 
 fn run(cli: Cli) -> unlhare::Result<()> {
@@ -191,6 +195,9 @@ fn run(cli: Cli) -> unlhare::Result<()> {
                         LhcStrategy::LongRangeFineTrial => {
                             unlhare::lhc::BlockStrategy::LongRangeFineTrial
                         }
+                        LhcStrategy::LongRangeFarTrial => {
+                            unlhare::lhc::BlockStrategy::LongRangeFarTrial
+                        }
                         LhcStrategy::PortfolioPpmTrial => {
                             unlhare::lhc::BlockStrategy::PortfolioPpmTrial
                         }
@@ -210,6 +217,9 @@ fn run(cli: Cli) -> unlhare::Result<()> {
                         LhcStrategy::LongRangeFineTrial => (unlhare::lhc::CODEC_MEMORY_BYTES
                             * workers)
                             .max(unlhare::lhc::LONG_RANGE_FINE_CREATE_MEMORY_BYTES),
+                        LhcStrategy::LongRangeFarTrial => (unlhare::lhc::CODEC_MEMORY_BYTES
+                            * workers)
+                            .max(unlhare::lhc::LONG_RANGE_FAR_CREATE_MEMORY_BYTES),
                         _ => unlhare::lhc::CODEC_MEMORY_BYTES * workers,
                     },
                     threads,

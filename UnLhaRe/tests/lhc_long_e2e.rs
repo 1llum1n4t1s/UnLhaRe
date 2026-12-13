@@ -1,7 +1,7 @@
-//! revision 12・13・14・15・16（大きな entry を長距離LZ LLZ1BLK で格納。13 は近傍距離符号を加えた frame revision 2、
+//! revision 12・13・14・15・16・17（大きな entry を長距離LZ LLZ1BLK で格納。13 は近傍距離符号を加えた frame revision 2、
 //! 14 は同じ符号で segment を 4MiB に広げた frame revision 3、15 はさらに literal の混合と slot 文脈の
-//! 長さ 8 区分を加えた frame revision 4、16 は literal の 16bit 確率（method 3）を加えた frame revision 5）の
-//! 公開API往復と拒否。
+//! 長さ 8 区分を加えた frame revision 4、16 は literal の 16bit 確率（method 3）を加えた frame revision 5、
+//! 17 は revision 16 と同じ符号で窓を 128MiB に広げた frame revision 6）の公開API往復と拒否。
 //! - 8MiB 以上の entry は LLZ1BLK、小さな entry は revision 11 と同じ候補を使う。
 //! - 作成の worker 数で書庫の byte は変わらない。codec memory が足りなければ処理前に拒否する。
 //! - 逐次・並列（wave 単位）の展開と検証で元に戻る。
@@ -960,9 +960,9 @@ fn revision15_mix_entries_round_trip_and_reject_malformed_frames() {
     assert_rejected(&root, "rev15 read as 13", &with_revision(&v15, 13), None);
     assert_rejected(&root, "rev15 read as 12", &with_revision(&v15, 12), None);
     assert_rejected(&root, "rev15 read as 11", &with_revision(&v15, 11), None);
-    // 未知の revision 17 は manifest の読み取りで拒否する。
-    let future = root.join("revision-17.lhc");
-    fs::write(&future, with_revision(&v15, 17)).unwrap();
+    // 未知の revision 18 は manifest の読み取りで拒否する。
+    let future = root.join("revision-18.lhc");
+    fs::write(&future, with_revision(&v15, 18)).unwrap();
     assert!(lhc::list_archive(&future, &limits).is_err());
     // frame revision だけを書き換える（wire CRC は付け直す）。4 を 2・3・5 にした frame は拒否する。
     for to in [2u16, 3, 5] {
@@ -1289,10 +1289,12 @@ fn revision16_fine_entries_round_trip_and_reject_cross_revision() {
     assert_rejected(&root, "rev16 read as 14", &with_revision(&v16, 14), None);
     assert_rejected(&root, "rev16 read as 12", &with_revision(&v16, 12), None);
     assert_rejected(&root, "rev16 read as 11", &with_revision(&v16, 11), None);
-    // 未知の revision 17 は manifest の読み取りで拒否する。
-    let future = root.join("revision-17.lhc");
-    fs::write(&future, with_revision(&v16, 17)).unwrap();
+    // 未知の revision 18 は manifest の読み取りで拒否する。
+    let future = root.join("revision-18.lhc");
+    fs::write(&future, with_revision(&v16, 18)).unwrap();
     assert!(lhc::list_archive(&future, &limits).is_err());
+    // revision 16 の書庫の header を 17 に書き換えても拒否する（frame revision 5 は revision 17 の frame ではない）。
+    assert_rejected(&root, "rev16 read as 17", &with_revision(&v16, 17), None);
     // frame revision だけを書き換える（wire CRC は付け直す）。5 を 2・3・4・6 にした frame は拒否する。
     for to in [2u16, 3, 4, 6] {
         let mut bytes = v16.clone();
@@ -1388,4 +1390,263 @@ fn revision16_fine_entries_round_trip_and_reject_cross_revision() {
     }
     let truncated = &v16[..fine_frame + 4 + length / 2];
     assert_rejected_entry(&root, "rev16 truncated", truncated, None, "heavy.bin");
+}
+
+// ---- revision 17（revision 16 と同じ符号、窓 128MiB、frame revision 6） ----
+
+#[test]
+fn revision17_memory_constants_are_ordered_and_within_two_gib() {
+    // 窓を広げた分だけ revision 16 の見積もりより大きく、事前検査の値は 1920MiB 以下（entry の buffer は別）。
+    const {
+        assert!(lhc::LONG_RANGE_FAR_CREATE_MEMORY_BYTES > lhc::LONG_RANGE_FINE_CREATE_MEMORY_BYTES);
+        assert!(lhc::LONG_RANGE_FAR_CREATE_MEMORY_BYTES <= 1920 << 20);
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "9MiB の符号化に時間がかかるため release で実行する"
+)]
+fn revision17_far_entries_round_trip_and_reject_cross_revision() {
+    let root = root("far");
+    let big = text((9 << 20) + 4321, 0x9e37_79b9);
+    let small = text(300_000, 0x1234_5678);
+    let mixed = two_kinds();
+    let heavy = literal_heavy(8 << 20, 0x1357_9bdf);
+    fs::write(root.join("big.txt"), &big).unwrap();
+    fs::write(root.join("small.txt"), &small).unwrap();
+    fs::write(root.join("mixed.bin"), &mixed).unwrap();
+    fs::write(root.join("heavy.bin"), &heavy).unwrap();
+    let far = BlockStrategy::LongRangeFarTrial;
+    let sources = || {
+        ["big.txt", "small.txt", "mixed.bin", "heavy.bin"].map(|name| SourceEntry {
+            path: root.join(name),
+            name: name.into(),
+        })
+    };
+    let make = |name: &str, threads: usize, memory: u64, strategy: BlockStrategy| {
+        let archive = root.join(name);
+        lhc::create_archive(
+            &archive,
+            &sources(),
+            &CreateOptions {
+                block_strategy: strategy,
+                max_codec_memory_bytes: memory,
+                threads,
+                skip_fsync: true,
+                ..Default::default()
+            },
+        )
+        .map(|()| archive)
+    };
+    let memory = lhc::LONG_RANGE_FAR_CREATE_MEMORY_BYTES;
+
+    // codec memory が足りなければ処理前に拒否し、書庫を作らない（revision 12〜16 の予算でも足りない）。
+    for short in [
+        lhc::CODEC_MEMORY_BYTES,
+        lhc::LONG_RANGE_WIDE_CREATE_MEMORY_BYTES,
+        lhc::LONG_RANGE_MIX_CREATE_MEMORY_BYTES,
+        lhc::LONG_RANGE_FINE_CREATE_MEMORY_BYTES,
+    ] {
+        let refused = make("refused.lhc", 1, short, far);
+        assert!(matches!(refused, Err(Error::Limit(_))), "{refused:?}");
+        assert!(!root.join("refused.lhc").exists());
+    }
+
+    let one = make("far-1.lhc", 1, memory, far).unwrap();
+    let four = make("far-4.lhc", 4, memory, far).unwrap();
+    let zero = make("far-0.lhc", 0, memory, far).unwrap();
+    let v17 = fs::read(&one).unwrap();
+    for other in [&zero, &four] {
+        assert_eq!(
+            v17,
+            fs::read(other).unwrap(),
+            "worker count must not change bytes"
+        );
+    }
+    assert_eq!(v17[8], 17, "archive revision");
+
+    // 4MiB 単位の LLZ1BLK（frame revision 6）。
+    let start = 32 + u32_at(&v17, 20);
+    let big_frames = frames_at(&v17, start, big.len(), 4 * MIB);
+    assert_eq!(big_frames.len(), 3);
+    let last = *big_frames.last().unwrap();
+    let small_at = last + 4 + u32_at(&v17, last) + 4;
+    let small_frames = frames_at(&v17, small_at, small.len(), MIB);
+    let last = *small_frames.last().unwrap();
+    let mixed_at = last + 4 + u32_at(&v17, last) + 4;
+    let mixed_frames = frames_at(&v17, mixed_at, mixed.len(), 4 * MIB);
+    let last = *mixed_frames.last().unwrap();
+    let heavy_at = last + 4 + u32_at(&v17, last) + 4;
+    let heavy_frames = frames_at(&v17, heavy_at, heavy.len(), 4 * MIB);
+    let llz: Vec<usize> = big_frames
+        .iter()
+        .chain(&mixed_frames)
+        .chain(&heavy_frames)
+        .copied()
+        .collect();
+    for &at in &llz {
+        assert_eq!(&v17[at + 4..at + 12], LLZ_MAGIC);
+        assert_eq!(frame_rev(&v17, at), 6);
+        assert!(v17[at + 4 + 10] <= 3);
+    }
+    assert_ne!(&v17[small_at + 4..small_at + 12], LLZ_MAGIC);
+
+    // 一覧・検証・展開（threads 0/1/4）で元に戻る。
+    let limits = Limits::default();
+    let total = (big.len() + small.len() + mixed.len() + heavy.len()) as u64;
+    assert_eq!(lhc::list_archive(&one, &limits).unwrap().len(), 4);
+    for threads in [0, 1, 4] {
+        let options = ExtractOptions {
+            threads,
+            skip_fsync: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            lhc::verify_archive_with_options(&one, &limits, &options)
+                .unwrap()
+                .bytes,
+            total
+        );
+        let output = root.join(format!("out-17-{threads}"));
+        lhc::extract_archive_with_options(&one, &output, &limits, &options).unwrap();
+        assert_eq!(fs::read(output.join("big.txt")).unwrap(), big);
+        assert_eq!(fs::read(output.join("small.txt")).unwrap(), small);
+        assert_eq!(fs::read(output.join("mixed.bin")).unwrap(), mixed);
+        assert_eq!(fs::read(output.join("heavy.bin")).unwrap(), heavy);
+    }
+
+    // revision 16 の書庫は変わらず読め、revision 17 とは相互に取り違えない。窓 64MiB に収まる入力では、
+    // 2 つの書庫の LLZ1BLK の payload は同じで、frame revision と wire CRC だけが違う。
+    let v16_path = make(
+        "fine-16.lhc",
+        4,
+        lhc::LONG_RANGE_FINE_CREATE_MEMORY_BYTES,
+        BlockStrategy::LongRangeFineTrial,
+    )
+    .unwrap();
+    let v16 = fs::read(&v16_path).unwrap();
+    assert_eq!(v16[8], 16, "revision 16 archive");
+    let options = ExtractOptions {
+        threads: 4,
+        skip_fsync: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        lhc::verify_archive_with_options(&v16_path, &limits, &options)
+            .unwrap()
+            .bytes,
+        total
+    );
+    assert_eq!(v16.len(), v17.len());
+    for &at in &llz {
+        let length = u32_at(&v17, at);
+        assert_eq!(length, u32_at(&v16, at));
+        assert_eq!(frame_rev(&v16, at), 5);
+        assert_eq!(
+            v16[at + 4 + 32..at + 4 + length],
+            v17[at + 4 + 32..at + 4 + length],
+            "same body"
+        );
+    }
+    assert_rejected(&root, "rev17 read as 16", &with_revision(&v17, 16), None);
+    assert_rejected(&root, "rev16 read as 17", &with_revision(&v16, 17), None);
+    assert_rejected(&root, "rev17 read as 15", &with_revision(&v17, 15), None);
+    assert_rejected(&root, "rev17 read as 12", &with_revision(&v17, 12), None);
+    assert_rejected(&root, "rev17 read as 11", &with_revision(&v17, 11), None);
+    // 未知の revision 18 は manifest の読み取りで拒否する。
+    let future = root.join("revision-18.lhc");
+    fs::write(&future, with_revision(&v17, 18)).unwrap();
+    assert!(lhc::list_archive(&future, &limits).is_err());
+    // frame revision だけを書き換える（wire CRC は付け直す）。6 を 2・3・4・5・7 にした frame は拒否する。
+    for to in [2u16, 3, 4, 5, 7] {
+        let mut bytes = v17.clone();
+        let at = big_frames[1];
+        let length = u32_at(&bytes, at);
+        bytes[at + 4 + 8..at + 4 + 10].copy_from_slice(&to.to_le_bytes());
+        seal(&mut bytes[at + 4..at + 4 + length]);
+        assert_rejected(
+            &root,
+            &format!("frame rev 6 rewritten as {to}"),
+            &bytes,
+            Some("LLZ1BLK"),
+        );
+    }
+    // revision 16 の frame revision 5 を 6 にした frame は拒否する。
+    {
+        let mut bytes = v16.clone();
+        let at = big_frames[1];
+        let length = u32_at(&bytes, at);
+        bytes[at + 4 + 8..at + 4 + 10].copy_from_slice(&6u16.to_le_bytes());
+        seal(&mut bytes[at + 4..at + 4 + length]);
+        assert_rejected(&root, "rev16 frame rewritten as 6", &bytes, Some("LLZ1BLK"));
+    }
+    // method byte の拒否（wire CRC は付け直す）。revision 17 も method 0〜3 だけを許す。
+    let set_method = |archive: &[u8], at: usize, value: u8| {
+        let mut bytes = archive.to_vec();
+        let length = u32_at(&bytes, at);
+        bytes[at + 4 + 10] = value;
+        seal(&mut bytes[at + 4..at + 4 + length]);
+        bytes
+    };
+    for value in [4u8, 255] {
+        assert_rejected_entry(
+            &root,
+            &format!("rev17 method {value}"),
+            &set_method(&v17, heavy_frames[0], value),
+            Some("LLZ1BLK"),
+            "heavy.bin",
+        );
+    }
+    // payload の破損・切り詰めは拒否し、公開しない。
+    let fine_frame = heavy_frames[0];
+    let length = u32_at(&v17, fine_frame);
+    let mut broken = v17.clone();
+    broken[fine_frame + 4 + 32 + (length - 32) / 2] ^= 0x24;
+    assert_rejected_entry(&root, "rev17 payload", &broken, None, "heavy.bin");
+    let truncated = &v17[..fine_frame + 4 + length / 2];
+    assert_rejected_entry(&root, "rev17 truncated", truncated, None, "heavy.bin");
+}
+
+/// 参照距離が 64MiB を超える入力（約 76MiB、作成に約 1.4GiB）で revision 17 が往復し、revision 16 より小さくなる。
+/// 遅くメモリを使うので通常は実行しない（`cargo test --release --test lhc_long_e2e -- --ignored`）。
+#[test]
+#[ignore = "約 76MiB の符号化に時間とメモリ（約 1.4GiB）を使うため通常は実行しない"]
+fn revision17_far_references_beyond_sixty_four_mib_round_trip() {
+    let root = root("far-window");
+    // 先頭の 6MiB の乱数的なテキストを、約 70MiB 離れた位置に写す（64MiB 超、128MiB 未満の距離）。
+    let head = text(6 << 20, 0x0f0f_1234);
+    let filler = text(70 << 20, 0xabcd_9876);
+    let mut data = head.clone();
+    data.extend_from_slice(&filler);
+    data.extend_from_slice(&head);
+    fs::write(root.join("big.txt"), &data).unwrap();
+    fs::write(root.join("small.txt"), b"x").unwrap();
+    let limits = Limits::default();
+    let mut sizes = Vec::new();
+    for (name, strategy, memory) in [
+        (
+            "far.lhc",
+            BlockStrategy::LongRangeFarTrial,
+            lhc::LONG_RANGE_FAR_CREATE_MEMORY_BYTES,
+        ),
+        (
+            "fine.lhc",
+            BlockStrategy::LongRangeFineTrial,
+            lhc::LONG_RANGE_FINE_CREATE_MEMORY_BYTES,
+        ),
+    ] {
+        let archive = create_with(&root, name, 4, memory, strategy).unwrap();
+        sizes.push(fs::metadata(&archive).unwrap().len());
+        let options = ExtractOptions {
+            threads: 4,
+            skip_fsync: true,
+            ..Default::default()
+        };
+        let output = root.join(format!("out-{name}"));
+        lhc::extract_archive_with_options(&archive, &output, &limits, &options).unwrap();
+        assert_eq!(fs::read(output.join("big.txt")).unwrap(), data);
+    }
+    assert!(sizes[0] < sizes[1], "far {} fine {}", sizes[0], sizes[1]);
 }

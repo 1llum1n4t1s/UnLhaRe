@@ -290,7 +290,7 @@ fn source_ok(scope: &Scope, s: usize, len: usize) -> bool {
 /// 距離は window 未満に限り、base より前（file 先頭より前・保持外）を指す参照は誤りとして拒否する。
 /// `NEAR` は frame revision 2 以降（近傍距離符号あり）か。`WIDE` は frame revision 4（距離 slot の文脈が
 /// 長さ 8 区分）か。`LIT` は literal の符号：`LIT_LZMA`（LZMA の 11bit 確率）、`LIT_MIX`（frame revision 4 以降の
-/// method 2、混合あり）、`LIT_FINE`（frame revision 5 の method 3、16bit 確率）。const generic で単相化
+/// method 2、混合あり）、`LIT_FINE`（frame revision 5・6 の method 3、16bit 確率）。const generic で単相化
 /// するので、revision 1〜3 と revision 4 の method 1 の経路は literal の混合の分岐・model を一切持たず、
 /// 従来（revision 14）と同じ速度で復号する。
 pub fn decode_segment<const NEAR: bool, const WIDE: bool, const LIT: u8>(

@@ -92,6 +92,8 @@ LHCの既定`mdl`は従来のrevision 1を維持します。明示指定の`hybr
 
 明示指定の`long-range-fine-trial`（Rust `BlockStrategy::LongRangeFineTrial`）はrevision 16の実験候補で、revision 15の構成に、literalを節ごとの16bit確率で符号化するmethod 3を加えます（LLZ1BLK frame revision 5）。frameごとにmethodを選びます。混合（method 2）は、混合なし（method 1）と16bit（method 3）の小さいほうに対して0.3%以上縮み、literal密度がrawの1/8以下のときだけです。それ以外は、16bitが小さければmethod 3、同じか大きければmethod 1です。仕様は[LHC_FORMAT.md](LHC_FORMAT.md)を参照してください。
 
+明示指定の`long-range-far-trial`（Rust `BlockStrategy::LongRangeFarTrial`）はrevision 17の実験候補で、revision 16と同じ符号のまま、参照できる窓を64MiBから128MiBに広げます（LLZ1BLK frame revision 6）。revision 12〜16の読取・作成は変わりません。作成は最大約1.9GiBのcodec memoryを使い（entryが長いほど一致置き場を絞り、entryのbufferを含めて2GiB以内）、256MiBを超えるentryでは符号化の窓を64MiBにします。展開は窓＋waveの約136MiBを履歴として保持します（実測のpeak working setは約142〜147MiB、revision 16は約78〜84MiB）。実測ではサイズは7-Zip `-mx9` 比0.778〜0.961で全16入力がrevision 16以下、作成のpeak commitは最大1837MiBでしたが、作成はrevision 16より15〜35%遅くなります。一致量が置き場の上限に近い入力では、作成が失敗することがあり、境目付近ではworker数によって成否が変わりえます（成功したときの出力はworker数に依りません）。仕様と既知の欠点は[LHC_FORMAT.md](LHC_FORMAT.md)を参照してください。
+
 開発版LHCの実操作（既存`create/list/test/extract`は引き続きLHA）：
 
 MDL復号のモデル表は同じCDFを共有して保持メモリを抑えます。[公開経路の評価](experiments/khc/forest-layout/PUBLIC_RESULT_20261006.md)では調整用11入力の観測展開private最大が約9.74MBから5.33MBへ減りました。全処理の最大メモリは圧縮側でほぼ不変で、全モデルが可変な最悪条件の追加領域も必要です。形式・既定戦略は変更しません。小幅な時間短縮は確認していますが、7-Zip総合優位の証拠ではありません。

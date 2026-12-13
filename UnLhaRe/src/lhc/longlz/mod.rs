@@ -1,19 +1,19 @@
-//! 長距離LZ（LLZ1BLK、archive revision 12・13・14・15）。大きな file の segment（revision 12・13 は 1MiB、
-//! 14・15 は 4MiB）を、同じ file の過去 64MiB までを参照できる LZMA 系の記号で符号化する。
+//! 長距離LZ（LLZ1BLK、archive revision 12〜17）。大きな file の segment（revision 12・13 は 1MiB、
+//! 14〜17 は 4MiB）を、同じ file の過去 64MiB（revision 17 は 128MiB）までを参照できる LZMA 系の記号で符号化する。
 //!
 //! 形式の定数（`LHC_FORMAT.md` に記す。worker 数などから決めない）:
-//! - segment は revision 12・13 では既存の block（1MiB）と同じ、revision 14・15 では 4MiB。wave は 2 segment。
+//! - segment は revision 12・13 では既存の block（1MiB）と同じ、revision 14〜17 では 4MiB。wave は 2 segment。
 //!   segment 長・近傍符号の有無は archive revision ごとの `Layout`（`layout_for`）で決まる。
 //! - segment k（file 内の番号）は、自分の segment と、wave の開始（k を 2 で切り捨てた segment の先頭）
 //!   より前の同じ file のデータだけを参照できる。同じ wave の他 segment は参照しない。
 //!   これにより、同じ wave の 2 segment は並列に復号できる。
-//! - 参照距離は 64MiB 未満。参照は file を越えない（block の復号には同じ file の履歴だけを使う）。
+//! - 参照距離は窓（`Layout::window`。revision 12〜16 は 64MiB、revision 17 は 128MiB）未満。参照は file を越えない（block の復号には同じ file の履歴だけを使う）。
 //! - LLZ1BLK は 8MiB 以上の entry にだけ現れてよい。読み手はその entry についてだけ履歴を保持する。
 //! - segment ごとに model・状態・rep 履歴・range 符号器を初期化する。符号化で縮まない segment は
 //!   無圧縮（method 0）で格納する。
 //!
 //! frame（32B の header ＋ payload）:
-//!   0..8 magic、8..10 frame revision（archive revision 12 は 1、13 は 2、14 は 3、15 は 4。1 対 1）、10 method（0 無圧縮／1 LZ）、11 予約0、
+//!   0..8 magic、8..10 frame revision（archive revision 12 は 1、13 は 2、14 は 3、15 は 4、16 は 5、17 は 6。1 対 1）、10 method（0 無圧縮／1 LZ）、11 予約0、
 //!   12..16 生データ長、16..20 payload 長、20..24 生データの CRC32、
 //!   24..28 wire CRC（header の 0..24 と 28..32、payload を通した CRC32）、28..32 予約0。
 //!
@@ -35,8 +35,12 @@
 //!   そろうことは形式の規則ではなく（`validate_frame` は frame 単独の検査）、encoder が無圧縮の frame を除いて
 //!   そろえる。method 1 の復号は混合の model を持たず、frame revision 3 と同じ速さで復号する。
 //!
-//! 作成時は file 全体を memory に置き、窓長＋探索単位（1MiB）の二分木（約 520MiB）を
-//! 使う。これは製品の codec 予算（64MiB）を超えるため、2026-11-14 に本人が大きな file に限って許可した。
+//! frame revision 6（archive revision 17）は、body の bit 列を frame revision 5 と同じにして、参照できる窓だけを
+//! 128MiB に広げる（header の frame revision 値と参照できる距離だけが違う）。
+//!
+//! 作成時は file 全体を memory に置き、窓長＋探索単位（1MiB）の二分木（revision 12〜16 は約 520MiB、revision 17 は
+//! 最大約 1032MiB）を使う。これは製品の codec 予算（64MiB）を超えるため、2026-11-14 に本人が大きな file に限って許可した
+//! （revision 17 の 2GiB 以内は 2026-11 の承認）。
 mod codec;
 mod mf;
 mod mix;
@@ -49,8 +53,6 @@ pub const MAGIC: &[u8; 8] = b"LLZ1BLK\0";
 pub const HEADER: usize = 32;
 /// 同時に復号できる segment の数（wave 幅）。
 pub const WAVE: usize = 2;
-/// 参照できる最大距離（この値未満）。
-pub const WINDOW: usize = 64 << 20;
 /// LLZ1BLK を使ってよい entry の最小長。
 pub const MIN_ENTRY: u64 = 8 << 20;
 /// 符号化器が LLZ1BLK を使う entry の最大長（file 全体を memory に置くための上限）。
@@ -74,6 +76,17 @@ pub const CREATE_MEMORY_BYTES_MIX: u64 = 1480 << 20;
 /// 3 本目の body（batch 4 と frame の保留で約 24MiB）と segment ごとの 16bit 表（12KiB）の分を足して余裕を持たせた
 /// 1520MiB（2GiB 以内）。file 自体の buffer（最大 512MiB）は別に要る。
 pub const CREATE_MEMORY_BYTES_FINE: u64 = 1520 << 20;
+/// revision 17（窓 128MiB）の作成メモリの事前検査の値（1920MiB）。entry 長を知らない段階の下限で、実際の見積もりは
+/// `create_estimate17`（木 8B × (窓＋1MiB)、hash 先頭・索引・前処理・余裕の 360MiB、一致置き場 `pool_budget_for`）で、
+/// entry 長 L ごとに「見積もり＋L ≤ 2032MiB」になるよう置き場を絞る。file 自体の buffer（最大 512MiB）は別に要る。
+pub const CREATE_MEMORY_BYTES_FAR: u64 = 1920 << 20;
+/// revision 17 で窓 128MiB のまま符号化する entry の最大長。これを超える entry は窓 64MiB で符号化する
+/// （木の大きさを抑え、file buffer と合わせて 2032MiB に収めるため。形式の窓は 128MiB のまま）。
+pub const FAR_FULL_WINDOW_MAX_ENTRY: u64 = 256 << 20;
+/// revision 17 の作成が許す全体（entry の buffer を含む）の上限。
+const FAR_TOTAL_BUDGET: u64 = 2032 << 20;
+/// 一致置き場の下限（`pool_budget_for`）。
+const FAR_POOL_MIN: u64 = 384 << 20;
 /// 一致探索の深さと、先読みを打ち切る一致長（7-Zip の mx9・fb273 に当たる）。
 const CUT: u32 = 152;
 const NICE: usize = 273;
@@ -92,6 +105,9 @@ pub const FRAME_REV_4: u16 = 4;
 /// frame revision 5（archive revision 16）：frame revision 4 に、16bit 精度の literal 確率（method 3）を加える。
 /// frame の配置・segment・参照範囲・method 1・2 の bit 列は frame revision 4 と同じ。
 pub const FRAME_REV_5: u16 = 5;
+/// frame revision 6（archive revision 17）：body の bit 列・method は frame revision 5 と同じで、参照できる窓だけを
+/// 128MiB に広げる。header の frame revision 値と参照できる距離だけが違う。
+pub const FRAME_REV_6: u16 = 6;
 
 /// LLZ1BLK frame の method byte（offset 10）。
 pub const METHOD_STORED: u8 = 0;
@@ -113,7 +129,14 @@ pub struct Layout {
     pub mix: bool,
     /// 16bit literal 確率の method 3（frame revision 5。mix も true）。
     pub fine: bool,
+    /// 参照できる最大距離（この値未満、byte）。revision 12〜16 は 64MiB、revision 17 は 128MiB。
+    pub window: usize,
 }
+
+/// revision 12〜16 の参照窓（64MiB）。
+const WINDOW_64: usize = 64 << 20;
+/// revision 17 の参照窓（128MiB）。
+const WINDOW_128: usize = 128 << 20;
 
 pub const LAYOUT_12: Layout = Layout {
     frame_rev: FRAME_REV_1,
@@ -121,6 +144,7 @@ pub const LAYOUT_12: Layout = Layout {
     near: false,
     mix: false,
     fine: false,
+    window: WINDOW_64,
 };
 pub const LAYOUT_13: Layout = Layout {
     frame_rev: FRAME_REV_2,
@@ -128,6 +152,7 @@ pub const LAYOUT_13: Layout = Layout {
     near: true,
     mix: false,
     fine: false,
+    window: WINDOW_64,
 };
 pub const LAYOUT_14: Layout = Layout {
     frame_rev: FRAME_REV_3,
@@ -135,6 +160,7 @@ pub const LAYOUT_14: Layout = Layout {
     near: true,
     mix: false,
     fine: false,
+    window: WINDOW_64,
 };
 pub const LAYOUT_15: Layout = Layout {
     frame_rev: FRAME_REV_4,
@@ -142,6 +168,7 @@ pub const LAYOUT_15: Layout = Layout {
     near: true,
     mix: true,
     fine: false,
+    window: WINDOW_64,
 };
 pub const LAYOUT_16: Layout = Layout {
     frame_rev: FRAME_REV_5,
@@ -149,6 +176,16 @@ pub const LAYOUT_16: Layout = Layout {
     near: true,
     mix: true,
     fine: true,
+    window: WINDOW_64,
+};
+/// revision 17：revision 16 と同じ符号で、frame revision 6、窓 128MiB。
+pub const LAYOUT_17: Layout = Layout {
+    frame_rev: FRAME_REV_6,
+    segment: 4 << 20,
+    near: true,
+    mix: true,
+    fine: true,
+    window: WINDOW_128,
 };
 
 /// archive revision に対応する形式（LLZ1BLK を持てない revision は None）。
@@ -159,6 +196,7 @@ pub fn layout_for(archive_revision: u8) -> Option<Layout> {
         14 => Some(LAYOUT_14),
         15 => Some(LAYOUT_15),
         16 => Some(LAYOUT_16),
+        17 => Some(LAYOUT_17),
         _ => None,
     }
 }
@@ -226,7 +264,7 @@ pub fn wave_start(block: usize, layout: Layout) -> usize {
 
 /// 履歴として必要な範囲の先頭（wave 開始から窓長だけ前、file 先頭より前には出ない）。
 pub fn history_start(block: usize, layout: Layout) -> usize {
-    wave_start(block, layout).saturating_sub(WINDOW)
+    wave_start(block, layout).saturating_sub(layout.window)
 }
 
 /// file 内の segment 番号 `block` の frame を復号する。`base` は file の byte 位置
@@ -302,27 +340,28 @@ fn decode_with(
         // 近傍符号（frame revision 1 だけ無し）・slot 文脈 8 区分（frame revision 4 以降）・literal の混合
         // （frame revision 4・5 の method 2）・16bit literal 確率（frame revision 5 の method 3）で単相化した復号器
         // を選ぶ。method 1 の経路は混合の model を持たない。validate_frame が、frame revision と archive revision の
-        // 対応を確かめ、混合のない revision の method 2 と、revision 16 以外の method 3 を拒否済み。
+        // 対応を確かめ、混合のない revision の method 2 と、revision 16・17 以外の method 3 を拒否済み。
         use codec::{LIT_FINE, LIT_LZMA, LIT_MIX};
+        let window = layout.window;
         if layout.mix {
             match frame[10] {
                 METHOD_LZ_FINE => codec::decode_segment::<true, true, LIT_FINE>(
-                    payload, base, &mut own, &scope, WINDOW,
+                    payload, base, &mut own, &scope, window,
                 )?,
                 METHOD_LZ_MIX => codec::decode_segment::<true, true, LIT_MIX>(
-                    payload, base, &mut own, &scope, WINDOW,
+                    payload, base, &mut own, &scope, window,
                 )?,
                 _ => codec::decode_segment::<true, true, LIT_LZMA>(
-                    payload, base, &mut own, &scope, WINDOW,
+                    payload, base, &mut own, &scope, window,
                 )?,
             }
         } else if layout.near {
             codec::decode_segment::<true, false, LIT_LZMA>(
-                payload, base, &mut own, &scope, WINDOW,
+                payload, base, &mut own, &scope, window,
             )?;
         } else {
             codec::decode_segment::<false, false, LIT_LZMA>(
-                payload, base, &mut own, &scope, WINDOW,
+                payload, base, &mut own, &scope, window,
             )?;
         }
         if own.len() != expected {
@@ -359,12 +398,55 @@ fn frame(method: u8, raw: &[u8], payload: &[u8], frame_rev: u16) -> Vec<u8> {
 /// 4 segment の batch と探索単位の増分（`MAX_PAIRS` × 1MiB × 8B ＝ 128MiB）が収まる。
 pub const POOL_BUDGET: usize = 640 << 20;
 
+/// 符号化が使う窓の長さ（byte）。形式の窓（`layout.window`）以下で、木の大きさを決める。file 長 `len` を超えず
+/// （最小 64KiB）、距離は常に形式の窓未満。revision 17 は、`FAR_FULL_WINDOW_MAX_ENTRY` を超える entry を 64MiB にする
+/// （作成メモリを 2GiB 以内に収めるため。出力は len とデータだけで決まる）。
+fn encode_window(layout: Layout, len: usize) -> usize {
+    if layout == LAYOUT_17 && len as u64 > FAR_FULL_WINDOW_MAX_ENTRY {
+        return WINDOW_64;
+    }
+    layout.window.min(len.max(1 << 16))
+}
+
+/// revision 17 の一致置き場の上限（byte）。`min(640MiB, 2032MiB − 360MiB − len − 8 × (W + 1MiB))`（W は
+/// `encode_window`）を、下限 384MiB で止める。他の revision は `POOL_BUDGET`。
+fn pool_budget_for(layout: Layout, len: usize) -> u64 {
+    if layout != LAYOUT_17 {
+        return POOL_BUDGET as u64;
+    }
+    let tree = 8 * (encode_window(layout, len) as u64 + (1 << 20));
+    FAR_TOTAL_BUDGET
+        .saturating_sub(360 << 20)
+        .saturating_sub(len as u64)
+        .saturating_sub(tree)
+        .min(POOL_BUDGET as u64)
+        .max(FAR_POOL_MIN)
+}
+
+/// revision 17 の作成時の見積もり（entry の buffer を除く、byte）：木 8B × (窓＋1MiB)、hash 先頭 64MiB・位置索引 128MiB・
+/// 探索単位の前処理 32MiB・余裕 64MiB・2・3 本目の body 72MiB の 360MiB、一致置き場の上限。
+#[cfg(test)]
+fn create_estimate17(len: usize) -> u64 {
+    8 * (encode_window(LAYOUT_17, len) as u64 + (1 << 20))
+        + (360 << 20)
+        + pool_budget_for(LAYOUT_17, len)
+}
+
 /// 作成の配分（形式ではなく、出力 byte に影響しない資源の割り当て）。
 /// 探索単位はどの revision も 1MiB（thread 同期の単位。前処理の大きさと木の余白を決める）。
 /// revision 12・13 は 4 segment（4MiB）を一度に parse し、置き場に上限を設けない。
 /// revision 14・15 は parse の batch は最大 4 segment（16MiB）で、置き場は `POOL_BUDGET` に収める。
-fn plan_for(layout: Layout, threads: usize) -> par::Plan {
-    if layout == LAYOUT_14 || layout == LAYOUT_15 || layout == LAYOUT_16 {
+/// revision 17 は entry 長 `len` に応じて置き場の上限を絞り、作成の全体（entry の buffer を含む）を 2032MiB に収める
+/// （`pool_budget_for`）。他の revision の配分は `len` によらず変わらない。
+fn plan_for(layout: Layout, threads: usize, len: usize) -> par::Plan {
+    if layout == LAYOUT_17 {
+        par::Plan {
+            find_unit: 1 << 20,
+            batch: threads.clamp(1, 4),
+            pool_budget: pool_budget_for(layout, len) as usize,
+            chunk_matches: (1 << 20) / 8,
+        }
+    } else if layout == LAYOUT_14 || layout == LAYOUT_15 || layout == LAYOUT_16 {
         par::Plan {
             find_unit: 1 << 20,
             batch: threads.clamp(1, 4),
@@ -393,7 +475,14 @@ pub fn encode_file(
     if (data.len() as u64) < MIN_ENTRY || data.len() as u64 > MAX_ENCODE_ENTRY {
         return Err("LLZ1BLK entry size outside the encoder range".into());
     }
-    encode_blocks_with(data, threads, layout, &plan_for(layout, threads), sink).map(|_| ())
+    encode_blocks_with(
+        data,
+        threads,
+        layout,
+        &plan_for(layout, threads, data.len()),
+        sink,
+    )
+    .map(|_| ())
 }
 
 /// wave（2 segment）ごとの literal の混合の選び方。製品は `Auto`、試験と診断（環境変数 `LLZ_MIX_CHOICE`）は
@@ -660,18 +749,18 @@ fn encode_blocks_choice(
 ) -> Result<par::Stats, String> {
     if !matches!(
         layout,
-        LAYOUT_12 | LAYOUT_13 | LAYOUT_14 | LAYOUT_15 | LAYOUT_16
+        LAYOUT_12 | LAYOUT_13 | LAYOUT_14 | LAYOUT_15 | LAYOUT_16 | LAYOUT_17
     ) {
         return Err("LLZ1BLK unknown layout".into());
     }
     if choice == MixChoice::AllFine && !layout.fine {
-        return Err("LLZ1BLK fine choice needs revision 16".into());
+        return Err("LLZ1BLK fine choice needs revision 16 or 17".into());
     }
     if data.len() >= u32::MAX as usize {
         return Err("LLZ1BLK entry exceeds 4GiB".into());
     }
-    // 窓は file 長以下に抑える（木の大きさを決める。距離は常に WINDOW 未満）。
-    let window = WINDOW.min(data.len().max(1 << 16));
+    // 窓は file 長以下に抑える（木の大きさを決める。距離は常に形式の窓 `layout.window` 未満）。
+    let window = encode_window(layout, data.len());
     let settings = codec::Settings {
         window,
         cut: CUT,
@@ -705,7 +794,7 @@ fn encode_blocks_choice(
             };
         }
         if layout.fine {
-            // revision 16 は frame ごとに独立に method を選ぶので wave で保留しない。
+            // revision 16・17（frame revision 5・6）は frame ごとに独立に method を選ぶので wave で保留しない。
             return emit_frame16(data, layout, choice, k, out, &mut log, sink);
         }
         held.push((k, out));
@@ -718,6 +807,17 @@ fn encode_blocks_choice(
     if emitted != data.len().div_ceil(layout.segment) {
         return Err("LLZ1BLK segment count".into());
     }
+    if let Some(file) = log.as_mut() {
+        use std::io::Write;
+        // 診断専用：この `stats` 行は revision 15・16 の `LLZ_WAVE_LOG` にも出る（出力 byte には影響しない）。
+        // 診断（feature `llz-diag` で環境変数があるときだけ）：窓・置き場の上限と実測。置き場が上限に迫ると、
+        // 早めの parse（early_parses）で並列度が落ちる。一致量が上限を超えると作成が失敗しうる（revision 17 の既知の欠点）。
+        let _ = writeln!(
+            file,
+            "stats window={} pool_budget={} peak_pool_bytes={} early_parses={} batches={}",
+            window, plan.pool_budget, stats.peak_pool_bytes, stats.early_parses, stats.batches
+        );
+    }
     Ok(stats)
 }
 
@@ -729,7 +829,7 @@ fn encode_blocks(data: &[u8], threads: usize, layout: Layout) -> Result<Vec<Vec<
         data,
         threads,
         layout,
-        &plan_for(layout, threads),
+        &plan_for(layout, threads, data.len()),
         &mut |f| {
             frames.push(f.to_vec());
             Ok(())
@@ -967,7 +1067,8 @@ mod tests {
         assert_eq!(layout_for(11), None);
         assert_eq!(layout_for(15), Some(LAYOUT_15));
         assert_eq!(layout_for(16), Some(LAYOUT_16));
-        assert_eq!(layout_for(17), None);
+        assert_eq!(layout_for(17), Some(LAYOUT_17));
+        assert_eq!(layout_for(18), None);
 
         let data = jittered((1 << 20) + 5000);
         let rev1 = encode_blocks(&data, 1, lay(FRAME_REV_1)).unwrap();
@@ -1335,17 +1436,18 @@ mod tests {
             start: 0,
         };
         let mut own = Vec::new();
-        codec::decode_segment::<true, false, 0>(&body, &base, &mut own, &scope, WINDOW).unwrap();
+        let window = LAYOUT_16.window;
+        codec::decode_segment::<true, false, 0>(&body, &base, &mut own, &scope, window).unwrap();
         assert_eq!(own, want);
         // frame revision 4 の method 1（slot 文脈 8 区分）・method 2（さらに literal の混合）でも、emitter と
         // 復号器は同じ記号列に戻る。
         let body = emit_symbols(&syms, 0, true, true, false);
         let mut own = Vec::new();
-        codec::decode_segment::<true, true, 0>(&body, &base, &mut own, &scope, WINDOW).unwrap();
+        codec::decode_segment::<true, true, 0>(&body, &base, &mut own, &scope, window).unwrap();
         assert_eq!(own, want);
         let body = emit_symbols(&syms, 0, true, true, true);
         let mut own = Vec::new();
-        codec::decode_segment::<true, true, 1>(&body, &base, &mut own, &scope, WINDOW).unwrap();
+        codec::decode_segment::<true, true, 1>(&body, &base, &mut own, &scope, window).unwrap();
         assert_eq!(own, want);
     }
 
@@ -1492,7 +1594,7 @@ mod tests {
         assert_eq!(wave_start(3, LAYOUT_14), 2 * seg);
         assert_eq!(wave_start(4, LAYOUT_14), 4 * seg);
         assert_eq!(history_start(3, LAYOUT_14), 0);
-        assert_eq!(history_start(20, LAYOUT_14), 20 * seg - WINDOW);
+        assert_eq!(history_start(20, LAYOUT_14), 20 * seg - LAYOUT_14.window);
     }
 
     /// segment 4MiB の参照規則（記号列を直接作って確かめる。符号化は要らず debug でも軽い）。
@@ -1880,7 +1982,7 @@ mod tests {
             data,
             threads,
             layout,
-            &plan_for(layout, threads),
+            &plan_for(layout, threads, data.len()),
             choice,
             &mut |f| {
                 frames.push(f.to_vec());
@@ -2053,7 +2155,8 @@ mod tests {
     #[test]
     fn llz_rev16_frame_revision_and_method_boundaries() {
         assert_eq!(layout_for(16), Some(LAYOUT_16));
-        assert_eq!(layout_for(17), None);
+        assert_eq!(layout_for(17), Some(LAYOUT_17));
+        assert_eq!(layout_for(18), None);
         let (l15, l16) = (LAYOUT_15, LAYOUT_16);
         assert_eq!(l16.segment, l15.segment);
         assert!(l16.near && l16.mix && l16.fine && !l15.fine);
@@ -2148,9 +2251,9 @@ mod tests {
         assert!(
             validate_frame(&frame(METHOD_STORED, &[], &[], FRAME_REV_5), 0, LAYOUT_16).is_err()
         );
-        // 未知の frame revision（6）は書き手も読み手も拒否する。
+        // 未知の frame revision（7）は書き手も読み手も拒否する。
         let unknown = Layout {
-            frame_rev: 6,
+            frame_rev: 7,
             ..LAYOUT_16
         };
         assert!(encode_blocks(&[0u8; 8], 1, unknown).is_err());
@@ -2477,5 +2580,209 @@ mod tests {
             assert_eq!(pick_method16(choice, 1000, 800, 790, 700, 100), expected);
             assert_eq!(pick_method16(choice, 1000, 1000, 1000, 1000, 900), expected);
         }
+    }
+
+    /// frame revision 6（archive revision 17）の形式：revision 16 と同じ segment・符号で、frame revision と窓だけが違う。
+    /// 17 と 16 の取り違え、frame revision の書き換えは拒否する。窓だけ・frame revision だけを変えた形式は、
+    /// 書き手は拒否し、読み手は `layout_for` がその layout を作らない。
+    #[test]
+    fn llz_rev17_format_boundaries() {
+        assert_eq!(layout_for(17), Some(LAYOUT_17));
+        assert_eq!(layout_for(18), None);
+        let (l16, l17) = (LAYOUT_16, LAYOUT_17);
+        assert_eq!(l17.segment, l16.segment);
+        assert!(l17.near && l17.mix && l17.fine);
+        assert_eq!((l16.frame_rev, l17.frame_rev), (FRAME_REV_5, FRAME_REV_6));
+        assert_eq!((l16.window, l17.window), (64 << 20, 128 << 20));
+        for layout in [LAYOUT_12, LAYOUT_13, LAYOUT_14, LAYOUT_15, LAYOUT_16] {
+            assert_eq!(layout.window, 64 << 20);
+        }
+        let raw = vec![0u8; 1000];
+        let body = [0u8; 100];
+        for method in [METHOD_STORED, METHOD_LZ, METHOD_LZ_MIX, METHOD_LZ_FINE] {
+            let b: &[u8] = if method == METHOD_STORED { &raw } else { &body };
+            let f6 = frame(method, &raw, b, FRAME_REV_6);
+            let f5 = frame(method, &raw, b, FRAME_REV_5);
+            assert!(
+                validate_frame(&f6, 1000, LAYOUT_17).is_ok(),
+                "method {method}"
+            );
+            assert!(
+                validate_frame(&f5, 1000, LAYOUT_17).is_err(),
+                "16 frame in 17"
+            );
+            assert!(
+                validate_frame(&f6, 1000, LAYOUT_16).is_err(),
+                "17 frame in 16"
+            );
+            // frame revision を 6 から 5・7・4 へ書き換え（wire CRC は付け直す）ても、revision 17 は拒否する。
+            for rev in [4u16, 5, 7] {
+                let mut moved = f6.clone();
+                moved[8..10].copy_from_slice(&rev.to_le_bytes());
+                reseal(&mut moved);
+                assert!(
+                    validate_frame(&moved, 1000, LAYOUT_17).is_err(),
+                    "rev {rev}"
+                );
+            }
+        }
+        for method in [4u8, 5, 255] {
+            assert!(
+                validate_frame(&frame(method, &raw, &body, FRAME_REV_6), 1000, LAYOUT_17).is_err()
+            );
+        }
+        // 窓だけ、または frame revision だけを変えた形式は、書き手は拒否する。読み手は `layout_for` がその layout を作らない。
+        let stored = frame(METHOD_STORED, &raw, &raw, FRAME_REV_6);
+        for unknown in [
+            Layout {
+                window: 128 << 20,
+                ..LAYOUT_16
+            },
+            Layout {
+                frame_rev: FRAME_REV_6,
+                ..LAYOUT_16
+            },
+            Layout {
+                window: 64 << 20,
+                ..LAYOUT_17
+            },
+            Layout {
+                frame_rev: 7,
+                ..LAYOUT_17
+            },
+        ] {
+            assert!(encode_blocks(&[0u8; 8], 1, unknown).is_err());
+            assert!(encode_choice(&[0u8; 8], 1, unknown, MixChoice::AllFine).is_err());
+        }
+        let seven = Layout {
+            frame_rev: 7,
+            ..LAYOUT_17
+        };
+        assert!(validate_frame(&stored, 1000, seven).is_err());
+        // 16bit の選択（AllFine）は revision 17 でも使える。
+        assert!(encode_choice(&[0u8; 8], 1, LAYOUT_17, MixChoice::AllFine).is_ok());
+        // wave と履歴の下限は窓 128MiB に従う。
+        let seg = LAYOUT_17.segment;
+        assert_eq!(wave_start(40, LAYOUT_17), wave_start(40, LAYOUT_16));
+        assert_eq!(history_start(40, LAYOUT_17), 40 * seg - (128 << 20));
+        assert_eq!(history_start(20, LAYOUT_17), 0);
+        assert_eq!(history_start(40, LAYOUT_16), 40 * seg - (64 << 20));
+    }
+
+    /// revision 17 の body は revision 16 と bit 列が同じで、header の frame revision と wire CRC だけが違い、
+    /// thread 数によらず同じ byte になる（窓が file 長以下なので、小さな入力では符号化の窓も同じ）。
+    #[test]
+    fn llz_rev17_matches_rev16_payloads_and_threads() {
+        let data = jittered((1 << 20) + 5000);
+        let f16 = encode_blocks(&data, 1, LAYOUT_16).unwrap();
+        let f17 = encode_blocks(&data, 1, LAYOUT_17).unwrap();
+        assert_eq!(f16.len(), f17.len());
+        for (a, b) in f16.iter().zip(&f17) {
+            assert_eq!(a.len(), b.len());
+            assert_eq!(&a[..8], &b[..8]);
+            assert_eq!(u16::from_le_bytes([a[8], a[9]]), FRAME_REV_5);
+            assert_eq!(u16::from_le_bytes([b[8], b[9]]), FRAME_REV_6);
+            assert_eq!(&a[10..24], &b[10..24]);
+            assert_eq!(&a[HEADER..], &b[HEADER..]);
+            assert!(validate_frame(a, LAYOUT_17.segment, LAYOUT_17).is_err());
+        }
+        assert!(validate_frame(&f17[0], data.len(), LAYOUT_17).is_ok());
+        assert_eq!(encode_blocks(&data, 4, LAYOUT_17).unwrap(), f17);
+        // 復号も同じ（履歴なしの先頭 segment）。
+        let out = decode_frame(&f17[0], data.len(), 0, &[], 0, LAYOUT_17).unwrap();
+        assert_eq!(out, data);
+    }
+
+    /// 窓 128MiB の参照規則（記号列を直接作る。履歴は同じ 4MiB の slice を 32 個並べるので、確保は 4MiB だけ）。
+    /// segment 34（wave 開始 136MiB）が距離 100MiB の一致を持つ frame は、revision 17 では復号でき、
+    /// revision 16（窓 64MiB）では拒否される。距離が窓と同じ 128MiB（dist0 = 128Mi）は revision 17 でも拒否する。
+    #[test]
+    fn llz_rev17_reference_window_is_128_mib() {
+        let seg = LAYOUT_17.segment;
+        let block = 34usize;
+        let hist: Vec<u8> = (0..seg).map(|i| (i * 7 % 251) as u8).collect();
+        // segment 2..34 の 32 個（履歴の先頭は 136MiB − 128MiB = 8MiB = segment 2）。
+        let blocks: Vec<&[u8]> = (0..32).map(|_| &hist[..]).collect();
+        let pos = block * seg + 8;
+        let syms = |dist0: usize| -> Vec<Sym> {
+            let mut s: Vec<Sym> = (0..8).map(|i| Sym::Lit(b'a' + i as u8)).collect();
+            s.push(Sym::Match {
+                len: 200,
+                dist: dist0 as u32,
+                near: None,
+            });
+            s
+        };
+        let make = |dist0: usize| {
+            let body = emit_symbols(&syms(dist0), block * seg, true, true, false);
+            let mut want: Vec<u8> = (0..8).map(|i| b'a' + i as u8).collect();
+            // 参照元は pos − (dist0 + 1)。履歴の各 segment は同じ内容なので、segment 内の位置だけで決まる。
+            let source = (pos - (dist0 + 1)) % seg;
+            want.extend_from_slice(&hist[source..source + 200]);
+            (frame(METHOD_LZ, &want, &body, FRAME_REV_6), want)
+        };
+        // 距離 100MiB：revision 17 は復号でき、revision 16（窓 64MiB）は frame revision の取り違えとして拒否する。
+        let (f, want) = make((100 << 20) - 1);
+        let got = decode_frame_blocks(&f, want.len(), block, &blocks, 2, LAYOUT_17).unwrap();
+        assert_eq!(got, want);
+        assert!(decode_frame_blocks(&f, want.len(), block, &blocks, 2, LAYOUT_16).is_err());
+        // revision 16 の frame として同じ記号列を格納しても、窓 64MiB の外なので拒否する。
+        let body = emit_symbols(&syms((100 << 20) - 1), block * seg, true, true, false);
+        let f16 = frame(METHOD_LZ, &want, &body, FRAME_REV_5);
+        let e = decode_frame_blocks(&f16, want.len(), block, &blocks, 2, LAYOUT_16).unwrap_err();
+        assert!(e.contains("outside") && e.contains("window"), "{e}");
+        // 窓の端：距離 128MiB（dist0 = 128Mi − 1）は revision 17 で復号でき、dist0 = 128Mi は拒否する。
+        let (f, want) = make((128 << 20) - 1);
+        assert_eq!(
+            decode_frame_blocks(&f, want.len(), block, &blocks, 2, LAYOUT_17).unwrap(),
+            want
+        );
+        let (f, want) = make(128 << 20);
+        let e = decode_frame_blocks(&f, want.len(), block, &blocks, 2, LAYOUT_17).unwrap_err();
+        assert!(e.contains("outside") && e.contains("window"), "{e}");
+    }
+
+    /// revision 17 の作成メモリの配分：置き場は全 entry 長で 384MiB 以上、見積もりは事前検査の 1920MiB 以下、
+    /// entry の buffer を足しても 2032MiB 以下。符号化の窓は 256MiB を超える entry だけ 64MiB。
+    #[test]
+    fn llz_rev17_create_memory_plan_stays_within_budget() {
+        const MIB: u64 = 1 << 20;
+        let cases: [u64; 9] = [8, 113, 114, 128, 200, 256, 256 + 1, 400, 512];
+        for l in cases {
+            let len = (l * MIB) as usize;
+            let p = pool_budget_for(LAYOUT_17, len);
+            assert!(
+                (384 * MIB..=640 * MIB).contains(&p),
+                "P({l}MiB) = {}",
+                p / MIB
+            );
+            let est = create_estimate17(len);
+            assert!(est <= CREATE_MEMORY_BYTES_FAR, "estimate({l}MiB)");
+            assert!(est + l * MIB <= 2032 * MIB, "total({l}MiB)");
+            assert_eq!(plan_for(LAYOUT_17, 4, len).pool_budget as u64, p);
+        }
+        // 設計の例：L ≤ 113MiB で 640、L = 128 で 512、L = 200 で 440、L = 256 で 384、256 を超えると 640（W = 64）。
+        for (l, want) in [(8, 640), (113, 640), (128, 512), (200, 440), (256, 384)] {
+            assert_eq!(pool_budget_for(LAYOUT_17, (l * MIB) as usize), want * MIB);
+        }
+        assert_eq!(
+            pool_budget_for(LAYOUT_17, (256 * MIB) as usize + 1),
+            640 * MIB
+        );
+        assert_eq!(pool_budget_for(LAYOUT_17, (512 * MIB) as usize), 640 * MIB);
+        // 窓：file 長以下（最小 64KiB）で、256MiB を超えると 64MiB。revision 16 の窓は 64MiB のまま。
+        assert_eq!(encode_window(LAYOUT_17, 300 << 20), 64 << 20);
+        assert_eq!(encode_window(LAYOUT_17, 256 << 20), 128 << 20);
+        assert_eq!(encode_window(LAYOUT_17, 100 << 20), 100 << 20);
+        assert_eq!(encode_window(LAYOUT_17, 10), 1 << 16);
+        assert_eq!(encode_window(LAYOUT_16, 300 << 20), 64 << 20);
+        assert_eq!(encode_window(LAYOUT_16, 100 << 20), 64 << 20);
+        // revision 16 以前の配分は entry 長によらず変わらない。
+        for layout in [LAYOUT_14, LAYOUT_15, LAYOUT_16] {
+            assert_eq!(plan_for(layout, 4, 8 << 20).pool_budget, POOL_BUDGET);
+            assert_eq!(plan_for(layout, 4, 500 << 20).pool_budget, POOL_BUDGET);
+        }
+        const { assert!(CREATE_MEMORY_BYTES_FAR > CREATE_MEMORY_BYTES_FINE) };
+        const { assert!(CREATE_MEMORY_BYTES_FAR <= 1920 << 20) };
     }
 }
