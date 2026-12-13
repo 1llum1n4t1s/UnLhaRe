@@ -562,6 +562,6 @@ literal（一致byte文脈の節を含む 0x300 節 × 文脈 8 通り、lc3）�
 ### 作成（encoder の選び方、形式の規則ではない）
 
 - parse は1回で、同じ記号列を3本の range 符号器（method 1・2・3）へ同時に書く（11bit確率の更新は共有し1回だけ）。method 1 と 2 の body は revision 15 と byte 一致する。
-- frame ごとの選択規則（A）：method 2 の実効長 M と method 1 の P1、method 3 の P3 を比べ、`M < P3` かつ revision 15 の混合の規則（P1 に対し0.3%以上縮み、literal 密度の上限以内、無圧縮にならない）を満たすときだけ method 2。そうでなければ `P3 < P1` なら method 3、それ以外（同値を含む）は method 1。body が格納できない frame は無圧縮（method 0）。wave 内で method が混ざってよい。これは encoder の方針で、形式の規則ではない。
+- frame ごとの選択規則（B）：method 1 の P1、method 3 の P3、method 2 の実効長 M について、F = min(P1, P3) に対し revision 15 の混合の規則（F に対し0.3%以上縮み、literal 密度の上限以内、無圧縮にならない）を満たすときだけ method 2。そうでなければ `P3 < P1` なら method 3、それ以外（同値を含む）は method 1。body が格納できない frame は無圧縮（method 0）。wave 内で method が混ざってよい。これは encoder の方針で、形式の規則ではない。
 - 診断（`llz-diag` feature）の環境変数 `LLZ_MIX_CHOICE=fine|plain|mix` で全 frame の method を 3・1・2 に固定した本物のrevision 16を作れる。
 - 作成の見積もり `LONG_RANGE_FINE_CREATE_MEMORY_BYTES` は1520MiB（revision 15 の1480MiB に3本目の body と16bit表の分を足した値）で、entry buffer（最大512MiB）と合わせて2GiB以下。

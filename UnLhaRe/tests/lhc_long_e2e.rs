@@ -1217,8 +1217,8 @@ fn revision16_fine_entries_round_trip_and_reject_cross_revision() {
             .map(|&at| method(archive, at))
             .collect::<Vec<_>>()
     };
-    // 自動選択（規則 A）：mixed.bin の前半は literal が少なく混合が 16bit より小さいので method 2、後半は長い一致ばかり
-    // で 16bit が混合なしより小さくならないので method 1。heavy.bin は混合のほうが小さくても literal 密度の上限で
+    // 自動選択（規則 B）：mixed.bin の前半は literal が少なく混合が min(P1, P3) より 0.3% 以上小さいので method 2、
+    // 後半は長い一致ばかりで 16bit が混合なしより小さくならないので method 1。heavy.bin は混合のほうが小さくても literal 密度の上限で
     // 退けられ、16bit が小さいので method 3。
     assert_eq!(methods(&v16, &mixed_frames), [2, 2, 1, 1]);
     assert_eq!(methods(&v16, &heavy_frames), [3, 3]);

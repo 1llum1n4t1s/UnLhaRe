@@ -414,9 +414,9 @@ pub enum MixChoice {
 
 /// revision 16 の frame ごとの method の選び方（encoder の方針で、形式ではない。どの method も復号できる）。
 /// `p1`・`p3`・`m` は混合なし・16bit・混合ありの body の実効長（格納できなければ生データ長）、`literals` は
-/// frame の literal の数。保守的な暫定規則：混合は、`choose_mix` の規則（P1 比 0.3% 以上縮み、literal の密度の上限）を
-/// 満たし、かつ混合が 16bit より小さいときだけ。そうでなければ速い側の小さいほう（16bit が小さければ method 3、
-/// 同じか大きければ method 1）。
+/// frame の literal の数。規則 B：速い側の小さいほう F = min(P1, P3) を基準に、混合は `choose_mix` の規則（F 比 0.3% 以上
+/// 縮み、literal の密度の上限）を満たすときだけ。そうでなければ F の側（16bit が小さければ method 3、同じか大きければ
+/// method 1）。16bit が速く小さい frame では、混合の縮みが 16bit に対する 0.3% に届かない限り混合しない。
 fn pick_method16(
     choice: MixChoice,
     raw_len: usize,
@@ -430,7 +430,7 @@ fn pick_method16(
         MixChoice::AllMix => METHOD_LZ_MIX,
         MixChoice::AllFine => METHOD_LZ_FINE,
         MixChoice::Auto => {
-            if m < p3 && choose_mix(p1 as u64, m as u64, literals as u64, raw_len as u64) {
+            if choose_mix(p1.min(p3) as u64, m as u64, literals as u64, raw_len as u64) {
                 METHOD_LZ_MIX
             } else if p3 < p1 {
                 METHOD_LZ_FINE
@@ -2433,11 +2433,11 @@ mod tests {
         );
     }
 
-    /// revision 16 の規則 A（`pick_method16`）の各枝を、値を組み立てて直接確かめる（raw は 1000 byte）。
+    /// revision 16 の規則 B（`pick_method16`）の各枝を、値を組み立てて直接確かめる（raw は 1000 byte）。
     #[test]
     fn pick_method16_covers_every_branch() {
         let auto = |p1, p3, m, literals| pick_method16(MixChoice::Auto, 1000, p1, p3, m, literals);
-        // 混合が 16bit より小さく、0.3% 以上縮み、literal 密度が上限（raw の 1/8）以下：method 2。
+        // 混合が F = min(P1, P3) より 0.3% 以上縮み、literal 密度が上限（raw の 1/8）以下：method 2。
         assert_eq!(auto(800, 790, 700, 100), METHOD_LZ_MIX);
         assert_eq!(auto(800, 790, 700, 125), METHOD_LZ_MIX, "density = 1/8");
         // 密度の上限を超えると混合は退けられ、16bit が小さければ method 3、同じか大きければ method 1。
@@ -2452,6 +2452,12 @@ mod tests {
         assert_eq!(auto(800, 800, 798, 100), METHOD_LZ, "0.25% shrink");
         assert_eq!(auto(800, 790, 798, 100), METHOD_LZ_FINE);
         assert_eq!(auto(1000, 1000, 997, 100), METHOD_LZ_MIX, "0.3% shrink");
+        // 縮みは F = min(P1, P3) に対して数える：P1 に対しては 10% 縮むが 16bit に対しては 0.2% なので混合しない。
+        assert_eq!(auto(1000, 900, 898, 100), METHOD_LZ_FINE, "0.22% of F");
+        assert_eq!(auto(1000, 900, 897, 100), METHOD_LZ_MIX, "0.33% of F");
+        // P3 > P1 のときの F は P1。
+        assert_eq!(auto(900, 1000, 897, 100), METHOD_LZ_MIX, "0.33% of P1");
+        assert_eq!(auto(900, 1000, 898, 100), METHOD_LZ, "0.22% of P1");
         // P3 == P1 は method 1、P3 < P1 は method 3、P3 > P1 は method 1。
         assert_eq!(auto(800, 800, 900, 100), METHOD_LZ);
         assert_eq!(auto(800, 799, 900, 100), METHOD_LZ_FINE);

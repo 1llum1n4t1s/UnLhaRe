@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- LHCに実験候補`long-range-fine-trial`（`BlockStrategy::LongRangeFineTrial`、archive revision 16、LLZ1BLK frame revision 5）を追加。frameのmethod 3で、literalの各bitを節ごとの16bit確率（初期値32768、移動量6、12bitへ`p>>4`で変換）で符号化する。method 0〜2はrevision 15と同じbit列。作成は1回のparseで3本のbodyを書き、frameごとに「混合が1より0.3%以上縮み、literalの密度が生データの1/8以下で、かつ16bit確率より小さければmethod 2、そうでなければ16bit確率が小さいときmethod 3、それ以外はmethod 1」で選ぶ（encoderの方針で形式の規則ではない）。revision 12〜15の出力と受理は変わらない。作成memoryの見積もりは1520MiB。
+- LHCに実験候補`long-range-fine-trial`（`BlockStrategy::LongRangeFineTrial`、archive revision 16、LLZ1BLK frame revision 5）を追加。frameのmethod 3で、literalの各bitを節ごとの16bit確率（初期値32768、移動量6、12bitへ`p>>4`で変換）で符号化する。method 0〜2はrevision 15と同じbit列。作成は1回のparseで3本のbodyを書き、frameごとに「混合がmethod 1と3の小さいほうより0.3%以上縮み、literalの密度が生データの1/8以下ならmethod 2、そうでなければ16bit確率が小さいときmethod 3、それ以外はmethod 1」で選ぶ（encoderの方針で形式の規則ではない）。revision 12〜15の出力と受理は変わらない。作成memoryの見積もりは1520MiB。
 
 ## 1.0.5 - 2026-11-18
 
