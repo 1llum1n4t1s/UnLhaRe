@@ -32,7 +32,9 @@ $taskProjectRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $taskPaths=Get-KhcStorageTaskPaths
 $taskTarget=$taskPaths.CargoTargetRoot
 $taskToolchain="$Toolchain-x86_64-pc-windows-msvc"
-$taskToolchainBin=Join-Path 'C:/Users/IMT/.rustup/toolchains' "$taskToolchain/bin"
+# rustupの保存先はRUSTUP_HOMEを優先し、未設定ならrustup既定の ~/.rustup を使う。
+$taskRustupHome=if($env:RUSTUP_HOME){$env:RUSTUP_HOME}else{Join-Path $env:USERPROFILE '.rustup'}
+$taskToolchainBin=Join-Path (Join-Path $taskRustupHome 'toolchains') "$taskToolchain/bin"
 $taskCargo=[IO.Path]::GetFullPath((Join-Path $taskToolchainBin 'cargo.exe'))
 $taskRustc=[IO.Path]::GetFullPath((Join-Path $taskToolchainBin 'rustc.exe'))
 foreach($taskRequiredTool in @($taskCargo,$taskRustc)){

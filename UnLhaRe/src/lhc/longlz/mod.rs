@@ -395,7 +395,7 @@ fn frame(method: u8, raw: &[u8], payload: &[u8], frame_rev: u16) -> Vec<u8> {
 }
 
 /// 一致置き場の確保量の目標上限（revision 14・15）。1 segment（4MiB）の置き場は通常 100MiB 前後で、
-/// 4 segment の batch と探索単位の増分（`MAX_PAIRS` × 1MiB × 8B ＝ 128MiB）が収まる。
+/// 4 segment の batch と探索単位の増分（`MAX_PAIRS` × 1MiB × 5B ＝ 80MiB）が収まる。
 pub const POOL_BUDGET: usize = 640 << 20;
 
 /// 符号化が使う窓の長さ（byte）。形式の窓（`layout.window`）以下で、木の大きさを決める。file 長 `len` を超えず
@@ -811,7 +811,7 @@ fn encode_blocks_choice(
         use std::io::Write;
         // 診断専用：この `stats` 行は revision 15・16 の `LLZ_WAVE_LOG` にも出る（出力 byte には影響しない）。
         // 診断（feature `llz-diag` で環境変数があるときだけ）：窓・置き場の上限と実測。置き場が上限に迫ると、
-        // 早めの parse（early_parses）で並列度が落ちる。一致量が上限を超えると作成が失敗しうる（revision 17 の既知の欠点）。
+        // 早めの parse（early_parses）で並列度が落ちる（revision 17 の既知の欠点 (a)）。
         let _ = writeln!(
             file,
             "stats window={} pool_budget={} peak_pool_bytes={} early_parses={} batches={}",
@@ -1804,7 +1804,8 @@ mod tests {
         let mut early = 0;
         let mut accepted = 0;
         for threads in [1usize, 3] {
-            let growth = (16 << 10) * par::MAX_PAIRS * 8 + threads * 1024 * 8;
+            let growth = (16 << 10) * par::MAX_PAIRS * par::STORED_MATCH_BYTES
+                + threads * 1024 * par::STORED_MATCH_BYTES;
             for step in 1..=12 {
                 let plan = par::Plan {
                     pool_budget: growth + step * (192 << 10),
@@ -1859,7 +1860,8 @@ mod tests {
         let mut early = 0;
         let mut accepted = 0;
         for threads in [1usize, 4] {
-            let growth = (16 << 10) * par::MAX_PAIRS * 8 + threads * 1024 * 8;
+            let growth = (16 << 10) * par::MAX_PAIRS * par::STORED_MATCH_BYTES
+                + threads * 1024 * par::STORED_MATCH_BYTES;
             for step in 1..=24 {
                 let budget = growth + step * (192 << 10);
                 let plan = par::Plan {
@@ -1895,6 +1897,37 @@ mod tests {
         for threads in [2usize, 4, 16] {
             assert_eq!(encode_blocks(&data, threads, LAYOUT_14).unwrap(), one);
         }
+    }
+
+    /// `encode_blocks` の出力 frame 列（連結）の CRC32 の基準値（revision 12〜17、thread 1・4・16 で同じ）。
+    /// 一致置き場の表現など、出力 byte を変えない最適化が byte を変えていないことを守る。
+    /// 値は置き場を 8B の `Match` で持つ版（2eafeef と同じ src）で記録した。
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "9MiB を 18 回符号化するため debug では遅い。release で実行する"
+    )]
+    fn llz_encode_blocks_crc_is_pinned() {
+        let data = sample((9 << 20) + 12_345);
+        let pinned: [(&str, Layout, u32); 6] = [
+            ("12", LAYOUT_12, 0x7874_ab79),
+            ("13", LAYOUT_13, 0x0a3a_2ade),
+            ("14", LAYOUT_14, 0x6d2b_f80e),
+            ("15", LAYOUT_15, 0x87c2_42a6),
+            ("16", LAYOUT_16, 0x5c29_478d),
+            ("17", LAYOUT_17, 0xabec_b79e),
+        ];
+        let mut got = Vec::new();
+        let mut bad = false;
+        for (name, layout, want) in pinned {
+            for threads in [1usize, 4, 16] {
+                let frames = encode_blocks(&data, threads, layout).unwrap();
+                let crc = crc32(&frames.concat());
+                bad |= crc != want;
+                got.push(format!("rev{name} t{threads} {crc:#010x}"));
+            }
+        }
+        assert!(!bad, "{got:#?}");
     }
 
     /// frame revision 3 の往復：thread 数で frame の byte が変わらず、逐次の復号で元に戻る。
