@@ -20,6 +20,8 @@
   - [ブロック単位試行 revision](docs/design/lhc-block-trial-revisions.md): revision 2〜8のblock単位候補試行。
   - [PPMIIテキスト候補](docs/design/lhc-portfolio-ppm.md): revision 11の`LPM1BLK`。
   - [長距離LZ](docs/design/lhc-long-range-lz.md): revision 12〜17の`LLZ1BLK`と大きなentryのメモリ例外。
+    - [literal混合と16bit確率](docs/design/lhc-literal-mixing.md): revision 15・16のliteral予測とmethodの選択。
+    - [128MiB窓](docs/design/lhc-far-window.md): revision 17の参照距離の拡大と作成のメモリ計画。
 - [KCS1空間符号化encoder](docs/design/lhc-spatial-encoder.md): 有界Count/Literal記録とメモリ課金。
 - [MDLの実装最適化](docs/design/lhc-mdl-optimizations.md): 形式を変えない表・decoderの最適化。
 - [研究用ツールと探索近似](docs/design/lhc-research-tools.md): 製品APIに影響しない計測・solid group・BT4/beam。
