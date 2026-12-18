@@ -674,7 +674,8 @@ pub fn encode_bodies(
     match s.coding {
         Coding::Single => encode_bodies_with::<RangeEnc>(data, s, plan, threads, sink),
         Coding::Dual => encode_bodies_with::<DualEnc>(data, s, plan, threads, sink),
-        Coding::Tri => encode_bodies_with::<TriEnc>(data, s, plan, threads, sink),
+        // method 4 の符号器は `Encoder` が持つので、literal の符号器は `Tri` と同じ。
+        Coding::Tri | Coding::Quad => encode_bodies_with::<TriEnc>(data, s, plan, threads, sink),
     }
 }
 

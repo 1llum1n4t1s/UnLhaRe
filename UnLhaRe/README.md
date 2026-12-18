@@ -94,6 +94,8 @@ LHCの既定`mdl`は従来のrevision 1を維持します。明示指定の`hybr
 
 明示指定の`long-range-far-trial`（Rust `BlockStrategy::LongRangeFarTrial`）はrevision 17の実験候補で、revision 16と同じ符号のまま、参照できる窓を64MiBから128MiBに広げます（LLZ1BLK frame revision 6）。revision 12〜16の読取・作成は変わりません。作成は最大約1.9GiBのcodec memoryを使い（entryが長いほど一致置き場を絞り、entryのbufferを含めて2GiB以内）、256MiBを超えるentryでは符号化の窓を64MiBにします。展開は窓＋waveの約136MiBを履歴として保持します（実測のpeak working setは約142〜147MiB、revision 16は約78〜84MiB）。実測ではサイズは7-Zip `-mx9` 比0.778〜0.961で全16入力がrevision 16以下、作成のpeak commitは最大1837MiBでしたが、作成はrevision 16より遅くなります（一致置き場の1件を5Bに詰めた後の実測で、200MiBの入力は詰める前より5〜28%短縮）。作成の出力はworker数に依りません。仕様と既知の欠点は[LHC_FORMAT.md](LHC_FORMAT.md)を参照してください。
 
+明示指定の`long-range-line-trial`（Rust `BlockStrategy::LongRangeLineTrial`）はrevision 18の実験候補で、revision 17と同じ窓・配置・method 0〜3 のまま、frame revision 7のmethod 4を加えます。method 4は、一致・rep・長さ・距離slotなどの制御記号の確率を「行の中の位置」（直前の改行より後の空白の数と直前byteの種類の80文脈）ごとに持ち、ログやCSVのように行の構造が強いデータで効きます。作成はframeごとに、revision 17の規則で選んだmethodより0.3%以上小さくなるときだけmethod 4にするので、どの入力もrevision 17より大きくなりません。実測（16入力、7-Zip `-mx9` 比）ではhdfsが0.9614から0.8737、bglが0.9325から0.8041になり、他の入力はrevision 17と同じかわずかに小さくなります。作成のメモリと配分はrevision 17と同じ（peak commitは最大約1.84GiB）、作成時間はrevision 17とほぼ同じで、展開はmethod 4を使うframeが多い入力（hdfs）でrevision 17より約15%遅くなります（4 thread、314→360ms）。bglは約35%、dblpは約3%速くなります（revision 17がmethod 2などで遅い入力）。ARM64は汎用の128bit整数版の経路を使い、ネイティブでの動作と速度は未検証です。仕様と実測は[LHC_FORMAT.md](LHC_FORMAT.md)と`experiments/khc/REVISION18_20261218.md`を参照してください。
+
 開発版LHCの実操作（既存`create/list/test/extract`は引き続きLHA）：
 
 MDL復号のモデル表は同じCDFを共有して保持メモリを抑えます。[公開経路の評価](experiments/khc/forest-layout/PUBLIC_RESULT_20261006.md)では調整用11入力の観測展開private最大が約9.74MBから5.33MBへ減りました。全処理の最大メモリは圧縮側でほぼ不変で、全モデルが可変な最悪条件の追加領域も必要です。形式・既定戦略は変更しません。小幅な時間短縮は確認していますが、7-Zip総合優位の証拠ではありません。

@@ -139,6 +139,11 @@ enum LhcStrategy {
     /// （entry 長に応じて絞り、file 自体の buffer を含めて 2GiB 以内）を使う。
     #[value(name = "long-range-far-trial")]
     LongRangeFarTrial,
+    /// revision 18: revision 17 の符号に、制御記号の確率を行の中の位置の文脈ごとに持つ method 4 を加え、frame ごとに
+    /// revision 17 の選択より 0.3% 以上小さいときだけ使う。作成に最大約 1.9GiB の codec memory（entry 長に応じて絞り、
+    /// file 自体の buffer を含めて 2GiB 以内）を使う。
+    #[value(name = "long-range-line-trial")]
+    LongRangeLineTrial,
 }
 
 fn run(cli: Cli) -> unlhare::Result<()> {
@@ -198,6 +203,9 @@ fn run(cli: Cli) -> unlhare::Result<()> {
                         LhcStrategy::LongRangeFarTrial => {
                             unlhare::lhc::BlockStrategy::LongRangeFarTrial
                         }
+                        LhcStrategy::LongRangeLineTrial => {
+                            unlhare::lhc::BlockStrategy::LongRangeLineTrial
+                        }
                         LhcStrategy::PortfolioPpmTrial => {
                             unlhare::lhc::BlockStrategy::PortfolioPpmTrial
                         }
@@ -220,6 +228,9 @@ fn run(cli: Cli) -> unlhare::Result<()> {
                         LhcStrategy::LongRangeFarTrial => (unlhare::lhc::CODEC_MEMORY_BYTES
                             * workers)
                             .max(unlhare::lhc::LONG_RANGE_FAR_CREATE_MEMORY_BYTES),
+                        LhcStrategy::LongRangeLineTrial => (unlhare::lhc::CODEC_MEMORY_BYTES
+                            * workers)
+                            .max(unlhare::lhc::LONG_RANGE_LINE_CREATE_MEMORY_BYTES),
                         _ => unlhare::lhc::CODEC_MEMORY_BYTES * workers,
                     },
                     threads,
