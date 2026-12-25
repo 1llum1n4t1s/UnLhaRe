@@ -169,6 +169,11 @@ foreach ($case in @(
     $label = "lx1-position-$($case.Tree)-mode$($case.Mode)"
     Write-Lx1Archive $label "position-$($case.Tree)-mode$($case.Mode)" $payload $bits
 }
+# 原版は、位置木の長さがすべて 0 の書庫を何もせず受理する（リテラルのみの本文）。
+$zeroPositionMode2 = (Bits 13 16) + (Bits 0 5) + (Bits 0 5) + (Bits 0 9) + (Bits 65 9) + (Bits 2 2) + ((Bits 0 4) * 128)
+Write-Lx1Archive 'lx1-zero-position-mode2' 'zero-position-mode2' ([Text.Encoding]::ASCII.GetBytes('A' * 13)) $zeroPositionMode2
+$zeroPositionMode3 = (Bits 13 16) + (Bits 0 5) + (Bits 0 5) + (Bits 0 9) + (Bits 65 9) + (Bits 3 2) + (Bits 16 5) + ((Bits 0 3) * 16)
+Write-Lx1Archive 'lx1-zero-position-mode3' 'zero-position-mode3' ([Text.Encoding]::ASCII.GetBytes('A' * 13)) $zeroPositionMode3
 # 同一ストリームで 3 → 0 → 1 → 2 → 3 と切り替え、表の持越しを確認する。
 $bits = New-CodedBlock ([Text.Encoding]::ASCII.GetBytes('AB')) @(1,1) 3
 foreach ($mode in 0,1,2,3) {

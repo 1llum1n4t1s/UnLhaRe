@@ -322,7 +322,6 @@ cmd_list()
 {
     FILE           *afp;
     LzHeader        hdr;
-    int             i;
 
     off_t packed_size_total;
     off_t original_size_total;
@@ -339,6 +338,11 @@ cmd_list()
         error("Cannot open archive \"%s\"", archive_name);
         exit(1);
     }
+    /*
+     * ヘッダー解析の error()+exit(1) や取消の longjmp でも共通 cleanup が書庫を閉じるよう、
+     * cmd_extract と同じく g_infp へ所有権を登録する。正常終了時は fclose 後に外す。
+     */
+    g_infp = afp;
     if (archive_is_msdos_sfx1(archive_name))
         seek_lha_header(afp);
 
@@ -357,11 +361,20 @@ cmd_list()
             original_size_total += hdr.original_size;
         }
 
+        /*
+         * 拡張 0x42 や level 1 の拡張長差引きで packed_size が負になると、相対 seek が
+         * ヘッダー開始より前へ戻り、同じヘッダーを読み続けて終わらない。
+         * cmd_extract（skip_to_nextpos の失敗）と同じ致命的エラーで打ち切る。
+         * 正常な書庫の packed_size は 0 以上なので結果は変わらない。
+         */
+        if (hdr.packed_size < 0)
+            fatal_error("Cannot seek to next header position from \"%s\"", hdr.name);
         if (afp != stdin)
             fseeko(afp, (off_t)hdr.packed_size, SEEK_CUR);
         else {
-            i = (int)hdr.packed_size;
-            while (i--)
+            /* 2 GiB 以上の本文を int へ切り詰めないよう off_t のまま読み飛ばす。 */
+            off_t skip = hdr.packed_size;
+            while (skip-- > 0)
                 fgetc(afp);
         }
     }
@@ -370,6 +383,7 @@ cmd_list()
 
     /* close archive file */
     fclose(afp);
+    g_infp = NULL;
 
     /* print tailer message */
     if (!quiet && !Lha_HasCommandHeaderError())

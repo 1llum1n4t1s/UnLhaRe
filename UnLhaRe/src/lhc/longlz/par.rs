@@ -26,12 +26,12 @@ use std::sync::{
     atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
-use super::codec::{Encoder, SegOut, Settings, segment_scope};
+use super::codec::{Coding, Encoder, SegOut, Settings, segment_scope};
 use super::mf::{
     FastMod, Finder, HASH3_BITS, MAX_LEN, MUL, Match, Scope, common, hash_bits_for, is_run_inside,
     run_match,
 };
-use super::rc::{Coder, DualEnc, RangeEnc};
+use super::rc::{Coder, DualEnc, RangeEnc, TriEnc};
 
 /// 全 thread で共有する木と 4byte hash の先頭。
 struct Shared {
@@ -46,34 +46,65 @@ struct Shared {
     cut: u32,
 }
 
+/// 置き場に詰めた一致 1 件（5B）。`dist | (len − 2) << 27` の下位 40bit を little endian で持つ。
+/// dist は距離−1 で 2^27 未満（窓 128MiB 以下）、len は 2..=273（len − 2 は 9bit）。
+#[derive(Clone, Copy)]
+struct Packed([u8; 5]);
+
+/// 置き場の 1 件の byte 数（一致置き場の見積もりに使う）。
+pub const STORED_MATCH_BYTES: usize = std::mem::size_of::<Packed>();
+
+/// 置き場が持てる窓の上限（byte）。距離−1 を 27bit に収める。
+const MAX_STORED_WINDOW: usize = 1 << 27;
+
+impl Packed {
+    #[inline(always)]
+    fn new(m: Match) -> Self {
+        debug_assert!(m.dist < 1 << 27 && (2..=MAX_LEN as u32).contains(&m.len));
+        let v = u64::from(m.dist) | ((u64::from(m.len) - 2) << 27);
+        let b = v.to_le_bytes();
+        Packed([b[0], b[1], b[2], b[3], b[4]])
+    }
+
+    #[inline(always)]
+    fn get(self) -> Match {
+        let b = self.0;
+        let lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        Match {
+            len: ((lo >> 27) | (u32::from(b[4]) << 5)) + 2,
+            dist: lo & ((1 << 27) - 1),
+        }
+    }
+}
+
 /// thread ごとの一致候補の置き場。
 struct Local {
     /// slot ごとの chunk 列（slot は segment 番号 % batch）。
-    slots: Vec<Vec<Vec<Match>>>,
+    slots: Vec<Vec<Vec<Packed>>>,
     /// chunk を確保できなかった。作成全体を失敗させる。
     failed: bool,
 }
 
-/// 一致置き場の chunk（容量 `cl` 個の Match）の共有の空き列。
+/// 一致置き場の chunk（容量 `cl` 個の `Packed`）の共有の空き列。
 struct Chunks {
     cl: usize,
-    free: Mutex<Vec<Vec<Match>>>,
+    free: Mutex<Vec<Vec<Packed>>>,
     created: AtomicUsize,
 }
 
 impl Chunks {
     /// 空き列にあれば再利用し、なければ新しく確保する（確保に失敗したら None）。
-    fn take(&self) -> Option<Vec<Match>> {
+    fn take(&self) -> Option<Vec<Packed>> {
         if let Some(c) = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Some(c);
         }
-        let mut c: Vec<Match> = Vec::new();
+        let mut c: Vec<Packed> = Vec::new();
         c.try_reserve_exact(self.cl).ok()?;
         self.created.fetch_add(1, Relaxed);
         Some(c)
     }
 
-    fn give(&self, mut c: Vec<Match>) {
+    fn give(&self, mut c: Vec<Packed>) {
         c.clear();
         self.free.lock().unwrap_or_else(|e| e.into_inner()).push(c);
     }
@@ -105,7 +136,7 @@ impl Local {
         let at = list.len() - 1;
         let c = &mut list[at];
         let start = at * chunks.cl + c.len();
-        c.extend_from_slice(keep);
+        c.extend(keep.iter().map(|&m| Packed::new(m)));
         start
     }
 }
@@ -529,7 +560,7 @@ impl Finder for Pre<'_> {
         let start = (e & ((1 << 40) - 1)) as usize;
         let chunk = &self.locals[t].slots[self.slot][start >> self.cl_shift];
         let off = start & ((1 << self.cl_shift) - 1);
-        out.extend_from_slice(&chunk[off..off + count]);
+        out.extend(chunk[off..off + count].iter().map(|p| p.get()));
     }
 
     fn skip(&mut self, _data: &[u8], _pos: usize) {}
@@ -539,7 +570,7 @@ impl Finder for Pre<'_> {
 const INFLIGHT: usize = 8;
 
 /// 1 位置で parse へ渡す一致の最大数（長い方から）。一致置き場の上限を決める。
-/// 最悪でも 位置数 × MAX_PAIRS × 8B に収まる（通常はその 1/4 未満）。
+/// 最悪でも 位置数 × MAX_PAIRS × 5B（`STORED_MATCH_BYTES`）に収まる（通常はその 1/4 未満）。
 pub const MAX_PAIRS: usize = 16;
 
 /// 並列作成の配分（形式ではなく、出力 byte に影響しない資源の割り当て）。
@@ -639,10 +670,12 @@ pub fn encode_bodies(
     sink: &mut dyn FnMut(usize, SegOut) -> Result<(), String>,
 ) -> Result<Stats, String> {
     // revision 15 は混合なし・ありの 2 本の符号器で同時に書く。それ以外は単一の符号器（従来と同じ code）。
-    if s.dual {
-        encode_bodies_with::<DualEnc>(data, s, plan, threads, sink)
-    } else {
-        encode_bodies_with::<RangeEnc>(data, s, plan, threads, sink)
+    // 診断（`Coding::Tri`）は、さらに混合なしの 16bit literal 確率の body を足す。
+    match s.coding {
+        Coding::Single => encode_bodies_with::<RangeEnc>(data, s, plan, threads, sink),
+        Coding::Dual => encode_bodies_with::<DualEnc>(data, s, plan, threads, sink),
+        // method 4 の符号器は `Encoder` が持つので、literal の符号器は `Tri` と同じ。
+        Coding::Tri | Coding::Quad => encode_bodies_with::<TriEnc>(data, s, plan, threads, sink),
     }
 }
 
@@ -669,6 +702,9 @@ fn encode_bodies_with<R: Coder>(
             || (unit.is_multiple_of(segment) && unit / segment <= batch))
     {
         return Err("LLZ plan is inconsistent with the segment length".into());
+    }
+    if s.window > MAX_STORED_WINDOW {
+        return Err("LLZ window exceeds the 128MiB the match store can hold".into());
     }
     let wave = s.wave.max(1);
     let window = s.window;
@@ -714,10 +750,10 @@ fn encode_bodies_with<R: Coder>(
         chunks: &chunks,
     };
     let cl_shift = cl.trailing_zeros();
-    let chunk_bytes = cl * std::mem::size_of::<Match>();
+    let chunk_bytes = cl * STORED_MATCH_BYTES;
     // 次の探索単位が置き場を最大でどれだけ増やすか（全位置が MAX_PAIRS 個、各 thread の端数の chunk）。
     let growth = unit
-        .saturating_mul(MAX_PAIRS * std::mem::size_of::<Match>())
+        .saturating_mul(MAX_PAIRS * STORED_MATCH_BYTES)
         .saturating_add(threads * chunk_bytes);
     let limited = plan.pool_budget != usize::MAX;
     let over = |chunks: &Chunks| {
@@ -826,4 +862,69 @@ fn encode_bodies_with<R: Coder>(
         stats.batches += 1;
     }
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 5B に詰めて戻すと、len 2..=273 の全部と距離の境界値（0、2^26±1、2^27−1 ほか）で元の値に戻る。
+    #[test]
+    fn packed_match_round_trips() {
+        assert_eq!(STORED_MATCH_BYTES, 5);
+        assert_eq!(std::mem::align_of::<Packed>(), 1);
+        let dists = [
+            0u32,
+            1,
+            2,
+            255,
+            256,
+            (1 << 16) - 1,
+            1 << 16,
+            (1 << 26) - 1,
+            1 << 26,
+            (1 << 26) + 1,
+            (1 << 27) - 2,
+            (1 << 27) - 1,
+            0x0555_5555,
+            0x02aa_aaaa,
+        ];
+        for len in 2..=MAX_LEN as u32 {
+            for dist in dists {
+                let got = Packed::new(Match { len, dist }).get();
+                assert_eq!((got.len, got.dist), (len, dist));
+            }
+        }
+    }
+
+    /// 窓が 2^27 を超えると、置き場へ詰められないので作成は失敗する（2^27 ちょうどは通る）。
+    #[test]
+    fn window_beyond_stored_limit_is_rejected() {
+        let data = vec![7u8; 1 << 16];
+        let settings = |window| Settings {
+            window,
+            cut: 16,
+            nice: 64,
+            segment: 64 << 10,
+            wave: 2,
+            near: true,
+            wide: true,
+            coding: Coding::Single,
+        };
+        let plan = Plan {
+            find_unit: 16 << 10,
+            batch: 2,
+            pool_budget: usize::MAX,
+            chunk_matches: 1024,
+        };
+        let err = encode_bodies(
+            &data,
+            &settings(MAX_STORED_WINDOW + 1),
+            &plan,
+            1,
+            &mut |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("128MiB"), "{err}");
+    }
 }

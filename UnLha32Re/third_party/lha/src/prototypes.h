@@ -122,6 +122,7 @@ int Lha_CommitCompressionArchive(const char* source, const char* destination);
 void Lha_OrderCompressionInputs(int count, char** files);
 void Lha_RestoreCompressionInputOrder(int count, char** files);
 unsigned int Lha_GetPathCodePage(void);
+int Lha_FindLastPathSeparator(const char* path);
 unsigned long Lha_GetFileAttributes(const char* path);
 void* Lha_OpenMetadataFile(const char* path, unsigned long access);
 int Lha_CommandShouldAddMember(const LzHeader* header);

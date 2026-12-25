@@ -81,11 +81,32 @@ pwsh -NoProfile -File .\scripts\test.ps1 -Profile Full
 
 ## 公開
 
-出力は `artifacts/releases/<VERSION>/UnLha32Re-win-x86.zip` と `.zip.sha256`。
-DLLの署名と第三者告知・ソースを確認したZIPを、そのまま対象のGitHub Releaseに添付する。
-公開時は対象タグ／コミットを確認し、リリースノートと両ファイルをアップロードして、取得したZIPのSHA256を照合する。
-公開前後で再ビルド・全互換試験を挟まない。
+配布元は Cloudflare R2（`https://unlhare.kagayoi.com/unlha32re/<VERSION>/`）だけで、GitHub Release とタグは使わない。
+`release.ps1` が作った `artifacts/releases/<VERSION>/` の署名済み ZIP とチェックサムを、`publish-r2.ps1` で配信する。
+
+公開の順序は次のとおり。ZIP に同梱するルート `README.md` は、`release.ps1` が `git archive HEAD` から取るコミット済みの内容になる。公開先は不変なので、README の版と URL は ZIP を作る前に新しい版へそろえる。
+
+1. `VERSION` を上げるコミットで、ルート `README.md` の配布バージョンと `unlha32re/<VERSION>/` の URL、`CHANGELOG.md` も新しい版にする。
+2. `release.ps1` で署名済み ZIP を作る。
+3. `publish-r2.ps1` で配信する（下記）。
+4. 公開 URL を確かめてから push する（リンクが実在するのは公開後）。
+
+```powershell
+# CLOUDFLARE_API_TOKEN（R2 書込み権限）を環境変数に設定しておく。値は引数・画面・ログへ出さない。
+# release.ps1 を -OutputDirectory で作った場合は、-DistDirectory にその出力先を必ず指定する
+# （省略すると既定の artifacts/releases/<VERSION>/ の古い ZIP を配信しうる。ZIP のコメントにあるコミットを表示するので確認する）。
+pwsh -NoProfile -File .\scripts\publish-r2.ps1 -Version <VERSION> [-DistDirectory <release.ps1 の出力先>]
+
+# ネットワークへ接続せず、入力検査だけを行う。
+pwsh -NoProfile -File .\scripts\publish-r2.ps1 -Version <VERSION> -ValidateOnly
+```
+
+- 置き場は `unlha32re/<VERSION>/UnLha32Re-win-x86.zip` と `.zip.sha256`。版付きで不変（immutable）。同じ版を同一内容で再実行すると `unchanged` で成功し、内容が違えば上書きせず失敗する。
+- 何も書く前に、ZIP とチェックサムの完全一致、ZIP の構成（`UnLha32Re-<VERSION>/` 配下の `bin/UNLHA32RE.DLL`・`LICENSE`・`THIRD_PARTY_NOTICES.md`・`README.md`・`COMPATIBILITY.md`・`README.txt`・`SHA256SUMS.txt`・`source/`）、同梱の `README.md` が今回の版の配布 URL を指していること、DLL の Authenticode 署名と互換版 3.00.0.5、ルート `VERSION` との一致を検査し、bucket の権限を確認する。
+- ZIP を先、チェックサムを後に置き、公開 URL から取り直して全ファイルのハッシュを照合する。最新版を示すフィードは置かないので、CDN の purge は要らない。
+- R2 の転送実装は UnLhaRe と共通（`UnLhaRe/scripts/R2Distribution.Common.ps1`）で、ここへコピーを増やさない。
+- 配信が途中で失敗したときは、再ビルドせず同じ DistDirectory のまま再実行する（置き済みのものは `unchanged` になる）。再ビルドすると署名のタイムスタンプで ZIP が変わり、置き済みの ZIP と照合できず失敗し続ける。公開前後で再ビルドを挟まない。
 
 300秒はローカル準備の予算で、署名のタイムスタンプ通信もこの予算に含む。時間を超えた実行は不合格になる。
-Sigilune のクラウドログインもこの予算に含む（事前に `sigilune login` を実行するとセッションを再利用する）。公開のGit／GitHub通信は別に計測する。
+Sigilune のクラウドログインもこの予算に含む（事前に `sigilune login` を実行するとセッションを再利用する）。R2への配信（`publish-r2.ps1`）は別に計測する。
 ローカル検証の実測と署名・公開の所要時間を分けて報告し、外部サービス待ちを含む成功を一律5分保証とは記載しない。

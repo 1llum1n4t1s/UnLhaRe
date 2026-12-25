@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Full','Release')][string]$Profile = 'Full',
+    # Full: 全比較（節目用）。Quick: 開発中の代表軸だけの関連回帰（test-quick.ps1）。Release: 候補単独スモーク。
+    [ValidateSet('Full','Quick','Release')][string]$Profile = 'Full',
     [switch]$CompareUpdatePolicyOracle,
     [ValidateSet('Full','Focused')][string]$CrcDialogCoverage = 'Full',
     [ValidateSet('Normal','Focused')][string]$CodecPayloadDisplay = 'Focused',
@@ -20,16 +21,23 @@ if ($Profile -eq 'Release') {
     & (Join-Path $PSScriptRoot 'release.ps1') -CheckOnly -WorkspaceRoot $WorkspaceRoot
     return
 }
+if ($Profile -eq 'Quick' -and ($CompareUpdatePolicyOracle -or
+        $PSBoundParameters.ContainsKey('CrcDialogCoverage') -or $PSBoundParameters.ContainsKey('CodecPayloadDisplay'))) {
+    # Quick は Full の統合区間を通らないため、Full 専用の網羅指定は受け付けない。
+    throw 'Quick プロファイルでは Full 専用の試験引数を指定できません。'
+}
 $desktopRunner = Join-Path $repositoryRoot 'artifacts\Release\DesktopRunner.exe'
 if (-not $IsolatedChild) {
     & (Join-Path $PSScriptRoot 'test-dwm-monitor.ps1')
     & (Join-Path $PSScriptRoot 'build.ps1') -Configuration Release
     $shell = (Get-Process -Id $PID).Path
-    $childArguments = @('-NoProfile', '-File', $PSCommandPath, '-IsolatedChild')
+    $childArguments = @('-NoProfile', '-File', $PSCommandPath, '-IsolatedChild', '-Profile', $Profile)
     if ($CompareUpdatePolicyOracle) { $childArguments += '-CompareUpdatePolicyOracle' }
     if ($WorkspaceRoot) { $childArguments += @('-WorkspaceRoot', $WorkspaceRoot) }
-    $childArguments += @('-CrcDialogCoverage', $CrcDialogCoverage)
-    $childArguments += @('-CodecPayloadDisplay', $CodecPayloadDisplay)
+    if ($Profile -eq 'Full') {
+        $childArguments += @('-CrcDialogCoverage', $CrcDialogCoverage)
+        $childArguments += @('-CodecPayloadDisplay', $CodecPayloadDisplay)
+    }
     Write-Host 'Tests run on a separate, non-visible desktop.'
     . (Join-Path $PSScriptRoot 'invoke-dwm-monitored-test.ps1')
     Invoke-DwmMonitoredTest -OutputRoot (Join-Path $repositoryRoot 'build\dwm-monitor') -TestAction {
@@ -192,7 +200,14 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw '圧縮・展開の統合テストに失敗しました。'
     }
-    if (Test-Path -LiteralPath $oracle) {
+    if ($Profile -eq 'Quick') {
+        # 開発中の関連回帰。原版との比較が前提なので、比較元がなければ未実行を明示して止める。
+        if (-not (Test-Path -LiteralPath $oracle)) {
+            throw "Quick プロファイルには比較元 DLL が必要です: $oracle"
+        }
+        & (Join-Path $PSScriptRoot 'test-quick.ps1') -TestProgram $testProgram -RunnerPath $desktopRunner `
+            -Oracle $oracle -Candidate $candidate -Workspace $integrationRoot
+    } elseif (Test-Path -LiteralPath $oracle) {
         $roundtripArchive = Join-Path $integrationRoot 'roundtrip.lzh'
         $levelOneArchive = Join-Path $fixtureRoot 'lha-test16-l1.lzh'
         $levelTwoArchive = Join-Path $fixtureRoot 'lha-test16-l2.lzh'
@@ -871,7 +886,8 @@ try {
         }
         Write-Host 'Response files: A/W/BOM, control state, literal names, non-nesting, and read failure compatible'
     }
-    if (Test-Path -LiteralPath $oracle) {
+    # 以降の原版比較は Full の区間。Quick は候補単独の fresh/列挙の実処理確認だけを共有する。
+    if ($Profile -ne 'Quick' -and (Test-Path -LiteralPath $oracle)) {
         $oracleFreshRoot = Join-Path $integrationRoot 'fresh-oracle'
         & $testProgram --fresh-effects $oracle $oracleFreshRoot
         if ($LASTEXITCODE -ne 0) {
@@ -888,7 +904,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw '候補 DLL の列挙コールバック実処理テストに失敗しました。'
     }
-    if (Test-Path -LiteralPath $oracle) {
+    if ($Profile -ne 'Quick' -and (Test-Path -LiteralPath $oracle)) {
         $oracleEnumRoot = Join-Path $integrationRoot 'enum-oracle'
         & $testProgram --enum-effects $oracle $oracleEnumRoot
         if ($LASTEXITCODE -ne 0) {
@@ -1239,6 +1255,13 @@ try {
         & (Join-Path $PSScriptRoot 'test-archive-paths.ps1') -TestProgram $testProgram `
             -Oracle $oracle -Candidate $candidate -Workspace (Join-Path $integrationRoot 'archive-paths') `
             -Archive $memorySelectionArchive
+        # 書庫由来の不正値に対する安全性例外（候補単独）。原版との一致ではなく、ホストを壊さないことを確かめる。
+        & (Join-Path $PSScriptRoot 'test-untrusted-input-safety.ps1') -TestProgram $testProgram `
+            -Candidate $candidate -Workspace (Join-Path $integrationRoot 'untrusted-input-safety')
+        # 破損した Huffman 符号表（符号長の連続数あふれ・過剰な符号木・不正な単一符号）を、
+        # メモリ展開の保護と CRC 検査の再走査で拒否・回復できること（候補単独、約20秒）。
+        & (Join-Path $PSScriptRoot 'test-huffman-safety.ps1') -TestProgram $testProgram `
+            -Candidate $candidate -Workspace (Join-Path $integrationRoot 'huffman-safety')
         & (Join-Path $PSScriptRoot 'test-config-registry.ps1') -TestProgram $testProgram `
             -Oracle $oracle -Candidate $candidate -Workspace (Join-Path $integrationRoot 'registry') `
             -Archive $memorySelectionArchive
@@ -1655,6 +1678,10 @@ try {
     }
 }
 
+if ($Profile -eq 'Quick') {
+    Write-Host 'Quick compatibility tests passed. Representative axes only; run the default Full profile before treating fixes as integrated.'
+    return
+}
 if ($CodecPayloadDisplay -eq 'Focused') {
     Write-Host 'Codec payload coverage: all payload/guard checks passed; normal-display comparisons are representative, not all-input coverage.'
 }

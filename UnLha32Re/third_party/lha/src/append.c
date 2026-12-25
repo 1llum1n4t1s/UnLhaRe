@@ -58,6 +58,16 @@ encode_lzhuf(FILE *infp, FILE *outfp,
         iface.original = size;
         start_indicator(name, size, "Freezing", 1 << dicbit);
         crc = encode(&iface);
+        /*
+         * fread_crc は読取りエラーも EOF と同じく短い読取りとして返すため、encode は
+         * 途中までの内容を「圧縮完了」として終える。そのまま確定すると、呼出し側が
+         * 欠けた内容で格納成功・完了通知（m では元ファイルの削除許可）まで進む。
+         * lh0（Lha_CopyStoredWithProgress）の fread 失敗と同じ "file read error" の
+         * 致命的エラーへ流し、格納を確定しない（cleanup が一時書庫を消す）。
+         * 単なる EOF（stat 後にファイルが縮んだ場合など）は ferror が立たないので従来どおり。
+         */
+        if (ferror(infp))
+            fatal_error("file read error");
         *packed_size_var = iface.packed;
         *original_size_var = iface.original;
     } else {
@@ -75,7 +85,13 @@ encode_lzhuf(FILE *infp, FILE *outfp,
         hdr_method[3] = iface.method == LZHUFFX_METHOD_NUM ? 'x' : iface.method + '0';
     }
 
+    /*
+     * stat 上のサイズが正でも、読めた量が 0（直前に切り詰められた等）だと除数が 0 になる。
+     * 空ファイルの格納（add_one の original_size == 0 経路）と同じく比率 0 とする。
+     */
     finish_indicator2(name, "Frozen",
-            (int) ((*packed_size_var * 100L) / *original_size_var));
+            *original_size_var > 0
+                ? (int) ((*packed_size_var * 100L) / *original_size_var)
+                : 0);
     return crc;
 }

@@ -60,6 +60,11 @@ $shell = (Get-Command pwsh).Source
 差分計算と連続回数をリセットします。試験が失敗した場合も、終了後最低10秒間の計測を行い、
 取得が遅い環境では5回の観測が終わるまで延長します。
 
+各サンプルと `summary.json` には、DWM のハンドル数・プライベートメモリ・ワーキングセットと、
+試験プロセス（`CompatibilityTests`、`DesktopRunner`）の USER／GDI オブジェクト数も記録します
+（`ResourceFirst`、`ResourceLast`、`PeakDwmHandles`、`PeakDwmPrivateBytes`、`PeakTestUserObjects`、`PeakTestGdiObjects`）。
+ウィンドウ資源が増え続けていないかを見る情報用の値で、`Status` の判定には使いません。
+
 継続高負荷では、実行ごとの専用 WPR セッションで `CPU.verbose` を使い、10秒間の CPU スタック採取を試みます。
 既存の WPR セッションを停止せず、DWM の再起動や管理者昇格も自動では行いません。
 WPR の権限不足・競合・失敗は採取結果へ明記します。採取に成功した ETL は WPA の

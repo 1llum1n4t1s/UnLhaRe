@@ -405,6 +405,24 @@ foreach ($api in $CommandApis) {
             throw 'LH3 の相互展開で候補書庫が変更されました'
         }
 
+        # 原版が作った書庫（位置群 0 の長さ 128 個を全て 0 で書く形を含む）のうち原版が正しく展開できるものは、候補も展開できること。
+        $oracleArchiveRows = @{}
+        foreach ($readerName in 'oracle','candidate') {
+            $reader = if ($readerName -eq 'oracle') { $Oracle } else { $Candidate }
+            $payloadArguments = @('--registry','','--legacy-payload-probe',$reader,$oracleFixture.Archive,$oracleFixture.Input)
+            if ($PayloadDisplay -eq 'Focused') { $payloadArguments += 'quiet' }
+            $rows = @(& $runner --timeout-seconds 120 $TestProgram @payloadArguments 2>&1 | ForEach-Object { "$_" })
+            if ($LASTEXITCODE -ne 0 -or $rows.Count -ne 3) {
+                throw "LH3 の原版書庫の展開確認が失敗しました: $api/$($specification.Name)/$readerName (exit $LASTEXITCODE)`n$($rows -join "`n")"
+            }
+            $oracleArchiveRows[$readerName] = $rows
+        }
+        if (@($oracleArchiveRows['candidate'] -notmatch ',payload=1,prefix=1,tail=1,guard=1$').Count -and
+            !@($oracleArchiveRows['oracle'] -notmatch ',payload=1,prefix=1,tail=1,guard=1$').Count) {
+            throw "候補が原版の LH3 書庫を展開できません: $api/$($specification.Name)`n$($oracleArchiveRows['candidate'] -join "`n")"
+        }
+        $payloadChecks += 6
+
         if ($specification.Expected -cne '-lh3-') {
             if ($oracleMember.Packed -ne $candidateMember.Packed -or $oracleMember.BodyHash -cne $candidateMember.BodyHash) {
                 throw "LH3 前後のフォールバック本文が原版と違います: $api/$($specification.Name)"

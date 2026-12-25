@@ -11,7 +11,7 @@ CPUだけで自己完結して復元できる。外部モデル・辞書・学�
 | offset | bytes | 内容 |
 | --- | ---: | --- |
 | 0 | 8 | ASCII `LHC1ARC` + NUL |
-| 8 | 1 | revision=1〜10 |
+| 8 | 1 | revision=1〜18（各revisionの規則は下の各節） |
 | 9 | 3 | flags/reserved=0 |
 | 12 | 4 | block limit=1,048,576 |
 | 16 | 4 | entry count |
@@ -526,3 +526,119 @@ Windows x64、製品の Release CLI、4thread、`--no-fsync`。7-Zipは LZMA2 d8
 | english | 46,074,592 | 45,792,811 | 52,031,726 | 0.8801 | 4/25 | 1.26 | 2.45〜2.54 | 2.35〜2.46 |
 
 dblp の作成は revision 14 と同等（中央値の比1.00）。全 wave を method 1 にした書庫の展開は revision 14 と同等（english・simplewiki で0.97〜1.02）。各 frame の payload は、試作（`examples/longlz` の `--lit 1 --wide 1` と `--wide 1`）の対応する segment と byte 一致する。経緯は[設計メモ](experiments/khc/TEXT_CLASS_DESIGN_20261114.md)にある。
+
+## Archive revision 16：literal を16bit確率で符号化する長距離LZ（実験候補）
+
+Rust `BlockStrategy::LongRangeFineTrial` / CLI `--strategy long-range-fine-trial` の明示指定だけがrevision 16を作る。entryの単位・segment（4MiB）・wave・窓・参照範囲・読む順序・許可するentryの規則はrevision 15と同じで、LLZ1BLKはframe revision 5だけを受理する。revision 15（frame revision 4）とrevision 16（frame revision 5）の取り違えは、archive revision と frame revision の不一致として拒否する。revision 12〜15の出力と受理は変えない。
+
+| archive revision | LLZ1BLK frame revision | segment | 近傍距離 | slot 文脈 8 区分 | literal |
+| ---: | ---: | ---: | --- | --- | --- |
+| 15 | 4 | 4MiB | あり | あり | method で 11bit（1）か混合（2） |
+| 16 | 5 | 4MiB | あり | あり | method で 11bit（1）、混合（2）、16bit確率（3） |
+
+### frame revision 5のmethod
+
+frame header offset 10 の method は、frame revision 5 でだけ次の4値を許す（offset 11 と offset 28〜32 は予約0で、0以外は拒否する）。
+
+| method | 内容 |
+| ---: | --- |
+| 0 | 無圧縮 |
+| 1 | LZ：frame revision 4 の method 1 と同じ bit 列 |
+| 2 | LZ：frame revision 4 の method 2 と同じ bit 列 |
+| 3 | LZ：slot 文脈 8 区分あり、literal を16bit確率で符号化 |
+
+frame revision 1〜4 の method 3 以上、frame revision 5 の method 4 以上は拒否する。method は frame ごとに独立に検査する（同じ wave の frame の method が異なってもよい）。
+
+### method 3 の literal 符号
+
+literal（一致byte文脈の節を含む 0x300 節 × 文脈 8 通り、lc3）の各 bit を、節ごとの16bit確率 `p`（bit=0 の確率）で符号化する。slot 文脈・長さ・距離など literal 以外の記号の符号は method 1 と同じ11bit確率のままで、segment ごとに初期化する。
+
+- 初期値：すべての節で `p = 32768`。
+- 12bit確率への変換：`p12 = p >> 4`（範囲は 3〜4092）を `range >> 12` の分割（`bound = (range >> 12) * p12`）で使う。bit=0 なら `range = bound`、1 なら `low += bound; range -= bound`。正規化は他の符号と同じ（`range < 2^24` で1 byte 出力）。
+- 更新（移動量6）：bit=0 なら `p += (65535 - p) >> 6`、bit=1 なら `p -= p >> 6`。`p` は 63〜65472 に収まる。
+- 一致byte文脈の節（0x100〜0x2FF）も同じ16bit確率・移動量6で、節番号は method 1 と同じ `((1 + 一致bit) << 8) + 先頭からの bit 列`。
+- 混合は使わない。stretch・squash の表と重みは不要で、復号の費用は method 1 の literal に近い。
+
+### 作成（encoder の選び方、形式の規則ではない）
+
+- parse は1回で、同じ記号列を3本の range 符号器（method 1・2・3）へ同時に書く（11bit確率の更新は共有し1回だけ）。method 1 と 2 の body は revision 15 と byte 一致する。
+- frame ごとの選択規則（B）：method 1 の P1、method 3 の P3、method 2 の実効長 M について、F = min(P1, P3) に対し revision 15 の混合の規則（F に対し0.3%以上縮み、literal 密度の上限以内、無圧縮にならない）を満たすときだけ method 2。そうでなければ `P3 < P1` なら method 3、それ以外（同値を含む）は method 1。body が格納できない frame は無圧縮（method 0）。wave 内で method が混ざってよい。これは encoder の方針で、形式の規則ではない。
+- 診断（`llz-diag` feature）の環境変数 `LLZ_MIX_CHOICE=fine|plain|mix` で全 frame の method を 3・1・2 に固定した本物のrevision 16を作れる。
+- 作成の見積もり `LONG_RANGE_FINE_CREATE_MEMORY_BYTES` は1520MiB（revision 15 の1480MiB に3本目の body と16bit表の分を足した値）で、entry buffer（最大512MiB）と合わせて2GiB以下。
+
+## Archive revision 17：窓を128MiBに広げた長距離LZ（実験候補）
+
+Rust `BlockStrategy::LongRangeFarTrial` / CLI `--strategy long-range-far-trial` の明示指定だけがrevision 17を作る。frameの配置・segment（4MiB）・wave（2 segment）・method 0〜3・body の bit 列・許可するentryの規則はrevision 16と同じで、違いは次の2点だけ。
+
+| archive revision | LLZ1BLK frame revision | 参照できる窓（距離はこの値未満） | 作成の事前検査 |
+| ---: | ---: | ---: | ---: |
+| 16 | 5 | 64MiB | 1520MiB |
+| 17 | 6 | 128MiB | 1920MiB |
+
+- LLZ1BLKはframe revision 6（header offset 8〜10）だけを受理する。revision 16（frame revision 5）とrevision 17（frame revision 6）の取り違えは、archive revision と frame revision の不一致として拒否する（frame revisionを6から5・7などへ書き換えた書庫も拒否する）。
+- 参照距離は128MiB未満、履歴の外・同じ wave の他 segment・file の外を指す参照は拒否する（revision 16 までと同じ規則）。revision 16 の書庫にある距離64〜128MiBの参照は、これまでどおり拒否する。revision 12〜16 の出力と受理は変えない（窓は64MiBのまま）。
+- revision 17 の frame の body は、窓64MiBに収まる入力（entry 長が64MiB以下）では revision 16 と byte 一致し、header の frame revision と wire CRC だけが違う。
+
+### 作成・展開のmemory
+
+- 展開側の履歴は窓＋wave（8MiB）の136MiBを保持する（revision 16 は72MiB）。展開側にmemory検査の口はなく、`ExtractOptions` へ上限は追加しない。確保に失敗すれば誤りとして拒否する。
+- 作成の符号化の窓 W は entry 長 L だけで決まる：L が256MiB以下なら `min(128MiB, max(L, 64KiB))`、256MiBを超えれば64MiB（作成の方針で、形式の窓は128MiBのまま。復号の距離検査は形式の窓で行うので、符号化の窓以下の距離とは矛盾しない）。
+- 作成の見積もり（entry buffer を除く）＝ `8B × (W + 1MiB)`（二分木）＋ 360MiB（hash先頭64MiB・位置索引128MiB・探索単位の前処理32MiB・余裕64MiB・2・3本目のbody72MiB）＋ P（一致置き場の上限）。P は `min(640MiB, 2032MiB − 360MiB − L − 8B × (W + 1MiB))` を下限384MiBで止めた値。L が113MiB以下で640MiB、128MiBで512MiB、200MiBで440MiB、256MiBで384MiB、256MiBを超えると W が64MiBに戻り640MiB。見積もりに entry buffer（L）を足した合計は全 L で2032MiB以下。
+- 事前検査の定数 `LONG_RANGE_FAR_CREATE_MEMORY_BYTES` は1920MiB（見積もりの最大は L ≈ 113.8MiB の約1918.2MiB で、これを含む）。entry buffer（最大512MiB）は別で、検査は revision 16 までと同じく作成の開始前に行う。
+- 成功したときの出力の byte はデータと layout だけで決まる。W は L（entry 長）だけで決まり、P と worker 数は成功した出力に影響しない（hdfs・enwikisource で worker 数を 1・4・16 にした作成の byte 一致を確かめた）。一致置き場の上限による作成の失敗は、下の (b) のとおり worker 数・一致の量によらず起きない。
+
+### 既知の欠点（作成の方針で、形式の規則ではない）
+
+- (a) 一致置き場が上限に近づくと、探索単位の途中でも完成済みの segment を先に parse する（早めの parse）。P が小さい（L が大きい）入力ほど、parse の開始が早まり並列度が下がりうる。出力は変わらない。
+- (b) 置き場の1件は5B（`dist | (len − 2) << 27` の下位40bitをlittle endianで詰める。距離−1は27bit未満、len − 2は9bit）で、`growth` の見積もりもこれに合わせた。この表現により、最悪（全位置が一致の最大数16件）でも作成は置き場の上限で失敗しない。失敗の経路（作成全体の `Error::Unsupported("LHC long-range encode: LLZ match store exceeds the memory budget")`。panic・巨大な確保・破損した書庫の公開はない）は残してあるが、P が小さすぎる別の plan でだけ起きる。窓が128MiBを超える設定は置き場に詰められないので作成が失敗する（revision 17 の窓は128MiB以下）。
+  - 判定は「使用中の置き場 ＋ 次の探索単位の最大増加 growth」と P の比較で、`growth` ＝ 探索単位（1MiB）× 16（1位置あたりの一致の最大数）× 5B（80MiB）＋ worker 数 T × chunk（128Ki件 × 5B ＝ 0.625MiB）。完成済みの segment を先に parse した後に置き場に残るのは、同じ segment の探索を終えた最大3探索単位（3 × 80MiB ＝ 240MiB）と worker ごとの端数 chunk（0.625MiB × T）だけなので、最悪でも 240 ＋ 0.625T ＋ growth（80 ＋ 0.625T）＝ 320 ＋ 1.25T MiB が P 以下なら失敗しない。worker は最大16（`create_workers`）で T = 16 のとき340MiB、P の下限384MiB以下なので、一致の量・worker 数・メモリ指定によらず作成はこの理由で失敗しない（chunk 末尾の余り最大15件は無視できる）。成功したときの byte は worker 数に依らない。
+  - 以前（置き場の1件が8B、chunk 1MiB）は growth が 128MiB ＋ T × 1MiB で、最悪が 3 × 128 ＋ 1 × T ＋ growth ＝ 512 ＋ 2T MiB となり、L = 256MiB（P = 384MiB）で一致が平均およそ10個/位置、L = 200MiB（P = 440MiB）でおよそ12個/位置を超える入力は失敗しえた。
+  - 実測（[REVISION17_20261213.md](experiments/khc/REVISION17_20261213.md)）では、16入力と5つの切り出し（113MiB〜512MiB）の作成で、8B の版でもこの失敗は再現しなかった。一致が極端に多い入力（たとえば同じ内容の繰り返しが大半の入力）は試していない。
+- (c) 作成の木（`son`・`head4`・`index`）の確保に失敗した場合は、`Vec` の確保失敗として abort する（エラーとして返さない）。revision 17 は木が最大約1032MiBと revision 16 の約2倍なので、メモリの逼迫した環境では起きやすい。
+- (d) 作成が revision 16 より遅い。実測（4 thread、3往復の中央値）では 15〜35% 遅く、CPU稼働率が下がる（早めの parse と一致置き場の縮小による並列度の低下が原因と見られるが、Pの効果の切り分けは未実施）。置き場の1件を8Bから5Bにした後（同じ日に旧版と交互に測った4 thread・3回の中央値、他の負荷が一部重なる）は、200MiBの hdfs が72.3秒から51.7秒（−28%）、simplewiki が56.3秒から40.8秒（−28%）、linux が32.7秒から31.2秒（−5%）になり、早めの parse は0回（batch 13）になった。revision 16 との差の再測は未実施。展開の履歴は136MiB（revision 16 は72MiB）で、実測のpeak working setは revision 17 が142〜147MiB、revision 16 が78〜84MiB。
+- 診断（`llz-diag` feature）では、`LLZ_WAVE_LOG` に作成の窓・置き場の上限・使用の最大・早めの parse の回数・batch 数（`stats` 行）を書く。この行は revision 15・16 の `LLZ_WAVE_LOG` にも出る（診断専用）。
+
+### 実測の要点（revision 17、Windows x64、unlhare 1.0.5 の候補ビルド、7-Zip 26.06 `-t7z -mx9 -m0=LZMA2:d8m:fb273 -mmt4`）
+
+- サイズ（revision 17 / 7-Zip）：16入力で 0.778〜0.961。16入力すべてで revision 17 は revision 16 以下（−0.22%〜−3.99%）。0.95を超えるのは hdfs（0.9614）だけ。往復は全件一致。
+- 作成のメモリ：peak commit は最大1837MiB（16入力、113MiB〜512MiBの切り出し、worker 16 を含む）。2GiB以内。
+- 作成時間：revision 16 より15〜35%長い。7-Zip比は hdfs 2.73、simplewiki 2.31、enwikisource 1.88、frwiki 1.87、linux 1.69（置き場の1件を5Bにする前の値。5B化後の短縮は (d)）。
+- 詳細は [REVISION17_20261213.md](experiments/khc/REVISION17_20261213.md)。
+
+## Archive revision 18：行の中の位置の文脈を制御記号に加えた長距離LZ（実験候補）
+
+Rust `BlockStrategy::LongRangeLineTrial` / CLI `--strategy long-range-line-trial` の明示指定だけがrevision 18を作る。frameの配置・segment（4MiB）・wave（2 segment）・窓（128MiB）・参照範囲・許可するentryの規則・method 0〜3 の bit 列はrevision 17と同じで、違いは次の3点だけ。revision 12〜17 の出力と受理は変えない。
+
+| archive revision | LLZ1BLK frame revision | 許すmethod | 窓 | 作成の事前検査 |
+| ---: | ---: | --- | ---: | ---: |
+| 17 | 6 | 0〜3 | 128MiB | 1920MiB |
+| 18 | 7 | 0〜4 | 128MiB | 1920MiB |
+
+- LLZ1BLKはframe revision 7（header offset 8〜10）だけを受理する。revision 17（frame revision 6）とrevision 18（frame revision 7）の取り違えは、archive revision と frame revision の不一致として拒否する。method 4 は frame revision 7 だけが許し、frame revision 1〜6 では拒否する。frame revision 7 の method 5 以上、offset 11 と 28〜32 の 0 でない値も拒否する。
+- method 0〜3 の意味と bit 列はframe revision 6と同じ（header の frame revision と wire CRC だけが違う）。
+- method 4 を加える。
+
+### method 4 の符号
+
+literal・pos_special・align・near_sel・near_sign・near_gap の符号は method 3 と同じ（literal は16bit確率・移動量6）。記号の並びも method 3 と同じで、次の制御記号の確率だけを「行の中の位置の文脈」`lc`（0〜79）ごとに別に持つ。すべて segment ごとに初期化する（11bit確率、初期値1024、移動量5）。
+
+- 文脈を持つ記号：is_match（`lc` × state × pos_state）、rep0_long（`lc` × state × pos_state）、is_rep・g0・g1・g2・near_flag（`lc` × state）、len・rep_len（`lc` ごとの長さ符号。choice・choice2・low・mid・high）、距離 slot（長さ-2 の8区分 × `lc`）。
+- `lc` ＝ `min(空白の数, 15) × 5 + 直前byteの種類`。空白の数は、segment の中で直前の LF（0x0A）より後にある空白（0x20）の数（タブは数えない）。LF がまだなければ、segment の先頭からの空白の数。segment の先頭は「直前が LF」（空白の数0、直前byteの種類は CR/LF）とする。直前byteの種類は、数字（0〜9）0、英字（A〜Z・a〜z）1、空白とタブ 2、CR と LF 3、その他 4。
+- `lc` は記号を書く（読む）直前の、これまでに出力した segment 内の全byteから決まる。一致の写し先は、写した範囲の後ろから LF を探し、その後ろの空白を数える（LF がなければ手前の空白の数に加える）。literal・short rep の後は、その 1 byte で進める。実装は、復号を速くするため、literal・short rep は 1 byte の更新、一致は写した範囲の末尾を 16 byte ずつ分岐なしに調べて更新する（結果は byte ごとに数える規則と同じ。形式の規則ではない）。
+- method 4 の payload は 5 byte 以上 raw 長未満（method 1〜3 と同じ）。method 4 を無圧縮にする規則も同じ。
+
+### 作成（encoder の選び方、形式の規則ではない）
+
+- parse は method 1〜3 と同じ価格（行の文脈は価格に入れない）で1回行い、同じ記号列を 4 本目の range 符号器（method 4）へも書く。method 1〜3 の body は revision 17 と byte 一致する。
+- frame ごとの選択：まず revision 17 の規則（B）で method を選び、その実効長を S17 とする（無圧縮ならraw長）。method 4 の実効長 p4 が S17 より 0.3% 以上小さい（`(S17 − p4) × 1000 ≥ 3 × S17`）ときだけ method 4 にする。「全 method の最小」ではない（混合の 0.3% の条件で選んだ method を僅かな差で覆さないため）。これにより、どの frame も revision 17 より大きくならない。
+- 診断（`llz-diag` feature）の環境変数 `LLZ_MIX_CHOICE=line` で全 frame を method 4 に固定した本物のrevision 18を作れる。
+- 作成の見積もり：revision 17 と同じ式・同じ値（固定 360MiB、一致置き場は下限 384MiB、事前検査 `LONG_RANGE_LINE_CREATE_MEMORY_BYTES` は 1920MiB、entry buffer を足した合計は全 L で 2032MiB 以下）。4 本目の body（method 4）と行の文脈の model は実測で revision 17 より約 6MiB しか増えず（hdfs・bgl）、最悪（4 segment の batch と保留 2 segment が各 4MiB 級の body を持つ場合）でも約 24MiB で、固定の見積もりの余裕 64MiB に収まるため、見積もりを増やさない。置き場の下限を下げて固定を増やす案（固定 384MiB・下限 360MiB）は、一致置き場の上限に近づく早めの parse を 200MiB の入力で増やした（frwiki 0→11 回、enwikisource 4→13 回）ので採らなかった。
+
+### 実測の要点（revision 18、Windows x64、7-Zip 26.06 `-t7z -mx9 -m0=LZMA2:d8m:fb273 -mmt4`）
+
+詳細は [REVISION18_20261218.md](experiments/khc/REVISION18_20261218.md)。利用者の判断で、展開が revision 17 より遅い（下記）ことを承知のうえで現行の方式（80 文脈）を採用した。
+
+- サイズ（16入力、7-Zip 比）：hdfs 0.9614→0.8737、bgl 0.9325→0.8041、dblp 0.8776→0.8625。method 4 を選ぶ frame がない9入力は revision 17 と byte 数が同じで、どの入力も revision 17 より大きくならない。
+- 展開（hdfs、4 thread の `lhc-extract`、他の負荷のない時間の中央値）：revision 17 の 314ms に対し 360ms（+14.6%）、1 thread の `lhc-test` は 632ms に対し 724ms（+14.6%）。method 4 を選ぶ frame の割合で変わる：bgl は 622→404ms（−35%。revision 17 が混合の method 2 で遅い入力）、dblp は 614→596ms（−3%）。いずれも method 4 を全 frame に固定した書庫での比較。原因は記号ごとの行の位置の更新で（hdfs の 1 thread で +57ms）、確率表の拡大は +20ms。
+- 実装の工夫（形式は変えない）：行の位置の更新を 16 byte 単位で分岐なしに行う（x86_64 は SSE2、ほかは 128bit 整数）、制御記号の確率を (`lc`, state) ごとに 32 byte に整列した 1 組に並べる、更新を各記号の経路で即時に行う。
+- 既知の制限：展開は hdfs で revision 17 比 +14.6%（目標 +3%、最低線 +10% には届かない）。ARM64（NEON）の経路は未検証（汎用の 128bit 整数版を使う。x86_64 では SSE2 版との一致を単体試験で確認）。

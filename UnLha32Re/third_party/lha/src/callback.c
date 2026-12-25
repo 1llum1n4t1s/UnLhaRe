@@ -125,6 +125,17 @@ cleanup()
 {
     /* 圧縮中断で encode_end_st0 に到達しなかった場合も解放する。 */
     free_st0_buffer();
+    /*
+     * 命令経路の復号（slide.c の decode）が CRC 不良・取消・不正入力で longjmp すると、
+     * decode 末尾の free(dtext) に到達せず辞書バッファが残る。DLL はホストプロセスで
+     * 長時間動くため、共通 cleanup で解放して NULL に戻す。
+     * 局所ガード（unlhare.cpp の DecodeArchiveMemberGuarded）は cleanup を通らず自前で
+     * 解放・NULL 化するので、ここで NULL を確認すれば二重解放にならない。
+     */
+    if (dtext) {
+        free(dtext);
+        dtext = NULL;
+    }
     if (g_infp) {
         fclose(g_infp);
         g_infp = NULL;

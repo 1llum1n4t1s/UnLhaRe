@@ -116,7 +116,7 @@ enum LhcStrategy {
     #[value(name = "portfolio-trial")]
     PortfolioTrial,
     PortfolioPpmTrial,
-    /// revision 12: 8MiB 以上の file を長距離LZ（同じ file の過去 64MiB を参照）で格納する。
+    /// revision 12: 8MiB 以上の file を長距離LZ（同じ file の過去 64MiB を参照。revision 17 は 128MiB）で格納する。
     /// 大きな file の作成に約 1.2GiB の codec memory（と file 自体の buffer）を使う。
     LongRangeTrial,
     /// revision 13: revision 12 の長距離LZに、距離を直前の rep 距離との差で書く近傍符号を加える。
@@ -131,6 +131,19 @@ enum LhcStrategy {
     /// 文脈の長さ 8 区分を加える。作成に約 1.4GiB の codec memory（と file 自体の buffer）を使う。
     #[value(name = "long-range-mix-trial")]
     LongRangeMixTrial,
+    /// revision 16: revision 15 の符号に、literal の 16bit 確率（混合なし）の method 3 を加え、frame ごとに
+    /// method を選ぶ。作成に約 1.5GiB の codec memory（と file 自体の buffer）を使う。
+    #[value(name = "long-range-fine-trial")]
+    LongRangeFineTrial,
+    /// revision 17: revision 16 と同じ符号で、参照できる窓を 128MiB に広げる。作成に最大約 1.9GiB の codec memory
+    /// （entry 長に応じて絞り、file 自体の buffer を含めて 2GiB 以内）を使う。
+    #[value(name = "long-range-far-trial")]
+    LongRangeFarTrial,
+    /// revision 18: revision 17 の符号に、制御記号の確率を行の中の位置の文脈ごとに持つ method 4 を加え、frame ごとに
+    /// revision 17 の選択より 0.3% 以上小さいときだけ使う。作成に最大約 1.9GiB の codec memory（entry 長に応じて絞り、
+    /// file 自体の buffer を含めて 2GiB 以内）を使う。
+    #[value(name = "long-range-line-trial")]
+    LongRangeLineTrial,
 }
 
 fn run(cli: Cli) -> unlhare::Result<()> {
@@ -184,6 +197,15 @@ fn run(cli: Cli) -> unlhare::Result<()> {
                         LhcStrategy::LongRangeMixTrial => {
                             unlhare::lhc::BlockStrategy::LongRangeMixTrial
                         }
+                        LhcStrategy::LongRangeFineTrial => {
+                            unlhare::lhc::BlockStrategy::LongRangeFineTrial
+                        }
+                        LhcStrategy::LongRangeFarTrial => {
+                            unlhare::lhc::BlockStrategy::LongRangeFarTrial
+                        }
+                        LhcStrategy::LongRangeLineTrial => {
+                            unlhare::lhc::BlockStrategy::LongRangeLineTrial
+                        }
                         LhcStrategy::PortfolioPpmTrial => {
                             unlhare::lhc::BlockStrategy::PortfolioPpmTrial
                         }
@@ -200,6 +222,15 @@ fn run(cli: Cli) -> unlhare::Result<()> {
                         LhcStrategy::LongRangeMixTrial => (unlhare::lhc::CODEC_MEMORY_BYTES
                             * workers)
                             .max(unlhare::lhc::LONG_RANGE_MIX_CREATE_MEMORY_BYTES),
+                        LhcStrategy::LongRangeFineTrial => (unlhare::lhc::CODEC_MEMORY_BYTES
+                            * workers)
+                            .max(unlhare::lhc::LONG_RANGE_FINE_CREATE_MEMORY_BYTES),
+                        LhcStrategy::LongRangeFarTrial => (unlhare::lhc::CODEC_MEMORY_BYTES
+                            * workers)
+                            .max(unlhare::lhc::LONG_RANGE_FAR_CREATE_MEMORY_BYTES),
+                        LhcStrategy::LongRangeLineTrial => (unlhare::lhc::CODEC_MEMORY_BYTES
+                            * workers)
+                            .max(unlhare::lhc::LONG_RANGE_LINE_CREATE_MEMORY_BYTES),
                         _ => unlhare::lhc::CODEC_MEMORY_BYTES * workers,
                     },
                     threads,

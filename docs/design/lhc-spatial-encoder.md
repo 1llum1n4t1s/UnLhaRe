@@ -1,0 +1,3 @@
+# LHC の KCS1 空間符号化 encoder
+
+開発版LHCのKCS1 encoderは、`src/lhc/spatial.rs`で一度の因果Voter走査から有界Count/Literal記録を作り、CDF確定後に再生する。記録は1件2B、入力長以下で、最大2MiBをcodecの64MiB枠に課金する。長さ0のCountは直後Literalのbit14へ併合し、Count0・literal bitsの順で再生する。Countのvarintと保存したLiteral幅から位置・残差を復元し、frame確保・stored fallback前に記録を破棄する。SpatialMdlでは保持MDL frameの実capacityも合算する。記録はwireへ出さず、KCS1形式・復号規則とPortfolioの同長順位を維持する。2026-10-23の有限API/CLI E2Eで旧3完全frameと旧24書庫データ部分の一致を確認したが、速度・実ピークmemory改善は未評価である。task内限定Rust1.98.1/LLDでのbuild/lintは成功した。既定Rust1.99.1の検証と、以前のMSVC補助プロセス残存によるwrapper失敗は別途未解決。[形式とメモリ境界](../../UnLhaRe/LHC_FORMAT.md#メモリと有限製品e2e)、[実行記録](../../UnLhaRe/experiments/khc/STORAGE.md)を参照する。

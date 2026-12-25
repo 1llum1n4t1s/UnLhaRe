@@ -48,6 +48,18 @@ make_table(short nchar, unsigned char bitlen[], short tablebits, unsigned short 
             exit(1);
         }
     }
+    if (total == 0 && tablebits <= 16) {
+        /*
+         * 符号長がすべて 0（記号なし）の表。原版は何もせずに受理し、LX1 や lh5 系の位置木が
+         * 全ゼロ長の書庫（リテラルだけの本文）を展開できる。上流は直前の表を残すが、それだと
+         * 別の木の内部節点を古い left/right でたどって復号が終わらなくなり得るため、
+         * 全エントリを記号 0（符号長 0）に固定する。部分的に不完全な表と過剰な表は、下で拒否する。
+         */
+        k = MIN(1 << tablebits, 4096);
+        for (j = 0; j < k; j++)
+            table[j] = 0;
+        return;
+    }
     if (total != 0x10000U || tablebits > 16) { /* 16 for weight below */
         error("make_table(): Bad table (case b)");
         exit(1);

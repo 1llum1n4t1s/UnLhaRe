@@ -43,7 +43,23 @@ static off_t   storage_size;
 #endif
 #define put_ptr         get_ptr
 #define setup_put(PTR)  (put_ptr = (PTR))
-#define put_byte(c)     (*put_ptr++ = (char)(c))
+#define put_byte(c)     put_header_byte((char)(c))
+
+/*
+ * write_header が書込み先 data[LZHEADER_STORAGE] の終端を設定する。
+ * level 2 では、書庫由来の Unicode 名・ディレクトリ拡張（各最大 1023 語）と他の拡張の合計が
+ * 4096 バイトを超えうるため（y -x1 / j -x1 の書き換えなど）、1 バイトごとに終端を検査し、
+ * 超える場合はスタックを壊す前に致命的エラーにする（コマンドのガードでエラーとして戻る）。
+ */
+static char *put_end = NULL;
+
+static void
+put_header_byte(char c)
+{
+    if (put_end && put_ptr >= put_end)
+        fatal_error("header is too long");
+    *put_ptr++ = c;
+}
 
 int optional_archive_kanji_code = NONE;
 int optional_system_kanji_code = NONE;
@@ -560,8 +576,18 @@ wintime_to_unix_stamp()
  *    size field is 4 bytes
  */
 
+/*
+ * whole_limit: 拡張ヘッダー連鎖の合計長（各拡張の size の和）の上限。
+ *   level 2 は header_size - 26、level 3 は header_size - 32（各 level の既存の総長照合と同じ基準）、
+ *   level 1 は基本ヘッダーの packed_size（拡張ヘッダー長 + 本文長）。
+ *   合計がこれを超える連鎖は正当な書庫では生じない（呼出し側の padding / packed_size の照合で
+ *   必ず不正になる）ため、超えた時点で読むのをやめて解析失敗にする。上限がないと、
+ *   偽ヘッダー候補ごとの再探索で候補位置以降の大量のデータを拡張として読み続け、
+ *   読取り量が二次的に増える。
+ */
 static ssize_t
-get_extended_header(FILE *fp, LzHeader *hdr, size_t header_size, unsigned int *hcrc)
+get_extended_header(FILE *fp, LzHeader *hdr, size_t header_size, unsigned int *hcrc,
+                    unsigned long long whole_limit)
 {
     char data[LZHEADER_STORAGE];
     int name_length;
@@ -569,11 +595,28 @@ get_extended_header(FILE *fp, LzHeader *hdr, size_t header_size, unsigned int *h
     int dir_length = 0;
     int i;
     ssize_t whole_size = header_size;
+    /* 上限判定用の合計。ssize_t（x86 では 32 bit）の桁あふれと独立に数える。 */
+    unsigned long long whole_total = header_size;
     int ext_type;
-    int n = 1 + hdr->size_field_length; /* `ext-type' + `next-header size' */
+    /*
+     * 次サイズ語の実際の幅。下の読取りは size_field_length == 2 のときだけ 2 バイト、
+     * それ以外は 4 バイトで読む。level 3 の size_field_length は書庫由来の値なので、
+     * 2 / 4 以外でも拡張内の配置（本体長・次サイズ語の位置）を実際の読取り幅に
+     * そろえる。正当な書庫（level 1/2 は 2、level 3 は 4）では従来の n と同じ値になる。
+     */
+    const size_t size_width = hdr->size_field_length == 2 ? 2 : 4;
+    int n = 1 + (int)size_width; /* `ext-type' + `next-header size' */
+    size_t payload;              /* ext-type と次サイズ語を除いた本体長 */
 
     if (hdr->header_level == 0)
         return 0;
+
+    /*
+     * 返却値 whole_size（ssize_t、x86 では 32 bit）が桁あふれしないよう上限を抑える。
+     * 正当なヘッダーの拡張合計は高々数十 KiB で、この値に近づくことはない。
+     */
+    if (whole_limit > 0x7fffffffULL - LZHEADER_STORAGE)
+        whole_limit = 0x7fffffffULL - LZHEADER_STORAGE;
 
     name_length = strlen(hdr->name);
 
@@ -588,26 +631,57 @@ get_extended_header(FILE *fp, LzHeader *hdr, size_t header_size, unsigned int *h
             exit(1);
         }
 
+        /*
+         * 連鎖の合計長の上限（L16）。巨大な 1 拡張を拒否する上の検査（exit）の結果は変えず、
+         * その後で判定する。合計は現在の拡張を含む値で、本体を読む前に打ち切る。
+         */
+        if (whole_total > whole_limit) {
+            error("Invalid header size (LHarc file ?)");
+            return -1;
+        }
+
+        /*
+         * ext-type（1 バイト）と次サイズ語を収められない長さの拡張は、どの種別でも
+         * 本体長が負になり、次サイズ語の位置も決まらない。従来は size_t の桁下がりで
+         * 負の skip（Invalid header: exit）や今回読み込んでいない data の残りの参照になっていた。
+         * 不正な拡張として、従来の多くの経路と同じ error + exit(1) で止める。
+         */
+        if (header_size < (size_t)n) {
+            error("Invalid header: %d", (int)header_size - n);
+            exit(1);
+        }
+        payload = header_size - n;
+
         if (fread(data, header_size, 1, fp) == 0) {
             error("Invalid header (LHa file ?)");
             return -1;
         }
 
+        /*
+         * 各 case は固定長フィールドを本体長（payload）に収まる場合だけ読む（C3）。
+         * 足りなければそのフィールドは読まない。どの case の後も switch 後に読取り位置を
+         * 拡張の終端（次サイズ語の先頭）へそろえるので、読み残し・読み過ぎで次サイズ語の
+         * 位置がずれたり、今回読み込んでいない data の残りを参照したりしない。
+         * 正しい長さの拡張では、各 case の読取り終了位置はもともと終端と一致するため
+         * 結果は変わらない。
+         */
         ext_type = get_byte();
         switch (ext_type) {
         case 0:
 #if DUMP_HEADER
             if (verbose_listing && verbose > 1) printf("     < header crc >\n");
 #endif
-            /* header crc (CRC-16) */
-            hdr->header_crc = get_word();
-            hdr->has_header_crc = TRUE;
-            /* clear buffer for CRC calculation. */
-            data[1] = data[2] = 0;
-            if (header_size - n - 2 > 0) {
-                hdr->common_header_flags = (unsigned char)get_byte();
-                hdr->has_common_header_flags = TRUE;
-                skip_bytes(header_size - n - 3);
+            /* header crc (CRC-16)。CRC の 2 バイトがない拡張では読まず、消去もしない。 */
+            if (payload >= 2) {
+                hdr->header_crc = get_word();
+                hdr->has_header_crc = TRUE;
+                /* clear buffer for CRC calculation. */
+                data[1] = data[2] = 0;
+                if (payload > 2) {
+                    hdr->common_header_flags = (unsigned char)get_byte();
+                    hdr->has_common_header_flags = TRUE;
+                    skip_bytes((int)(payload - 3));
+                }
             }
             break;
         case 1:
@@ -616,7 +690,7 @@ get_extended_header(FILE *fp, LzHeader *hdr, size_t header_size, unsigned int *h
 #endif
             /* filename */
             name_length = (int)
-                get_bytes(hdr->name, header_size-n, sizeof(hdr->name)-1);
+                get_bytes(hdr->name, (int)payload, sizeof(hdr->name)-1);
             hdr->name[name_length] = 0;
             break;
         case 2:
@@ -624,7 +698,7 @@ get_extended_header(FILE *fp, LzHeader *hdr, size_t header_size, unsigned int *h
             if (verbose_listing && verbose > 1) printf("     < directory >\n");
 #endif
             /* directory */
-            dir_length = (int)get_bytes(dirname, (size_t)(header_size-n), sizeof(dirname)-1);
+            dir_length = (int)get_bytes(dirname, (int)payload, sizeof(dirname)-1);
             dirname[dir_length] = 0;
             break;
         case 0x40:
@@ -632,7 +706,8 @@ get_extended_header(FILE *fp, LzHeader *hdr, size_t header_size, unsigned int *h
             if (verbose_listing && verbose > 1) printf("     < MS-DOS attribute >\n");
 #endif
             /* MS-DOS attribute */
-            hdr->attribute = get_word();
+            if (payload >= 2)
+                hdr->attribute = get_word();
             break;
         case 0x41:
 #if DUMP_HEADER
@@ -677,11 +752,25 @@ get_extended_header(FILE *fp, LzHeader *hdr, size_t header_size, unsigned int *h
 #endif
 #ifdef HAVE_UINT64_T
             /* 64bits file size header (UNLHA32 extension) */
-            hdr->packed_size = get_longlongword();
-            hdr->original_size = get_longlongword();
+            /* 16 バイト未満なら読まない。16 バイトを超える残りは switch 後の位置合わせで飛ばす。 */
+            if (payload >= 16) {
+                hdr->packed_size = get_longlongword();
+                hdr->original_size = get_longlongword();
+                /*
+                 * level 1 の上限は基本ヘッダーの 32 bit packed_size（拡張長 + 本文長）で決めて
+                 * いるが、4 GiB を超える項目ではその値が切り詰め・別の意味（本文長だけ等）に
+                 * なり得る。0x42 の 64 bit 値を持つ level 1 の書込み形式を確認できないため、
+                 * 正当な書庫を拒否しないよう、どちらかの値に収まれば許可する。
+                 */
+                if (hdr->header_level == 1 && hdr->packed_size > 0 &&
+                    (unsigned long long)hdr->packed_size > whole_limit)
+                    whole_limit = (unsigned long long)hdr->packed_size
+                        < 0x7fffffffULL - LZHEADER_STORAGE
+                        ? (unsigned long long)hdr->packed_size
+                        : 0x7fffffffULL - LZHEADER_STORAGE;
+            }
 #else
-            skip_bytes(8);
-            skip_bytes(8);
+            /* 位置は switch 後にそろえるので、ここでは何も読まない。 */
 #endif
 
             break;
@@ -731,22 +820,25 @@ get_extended_header(FILE *fp, LzHeader *hdr, size_t header_size, unsigned int *h
             if (verbose_listing && verbose > 1) printf("     < UNIX permission >\n");
 #endif
             /* UNIX permission */
-            hdr->unix_mode = get_word();
+            if (payload >= 2)
+                hdr->unix_mode = get_word();
             break;
         case 0x51:
 #if DUMP_HEADER
             if (verbose_listing && verbose > 1) printf("     < UNIX gid and uid >\n");
 #endif
             /* UNIX gid and uid */
-            hdr->unix_gid = get_word();
-            hdr->unix_uid = get_word();
+            if (payload >= 4) {
+                hdr->unix_gid = get_word();
+                hdr->unix_uid = get_word();
+            }
             break;
         case 0x52:
 #if DUMP_HEADER
             if (verbose_listing && verbose > 1) printf("     < UNIX group name >\n");
 #endif
             /* UNIX group name */
-            i = (int)get_bytes(hdr->group, (size_t)(header_size-n), sizeof(hdr->group)-1);
+            i = (int)get_bytes(hdr->group, (int)payload, sizeof(hdr->group)-1);
             hdr->group[i] = '\0';
             break;
         case 0x53:
@@ -754,7 +846,7 @@ get_extended_header(FILE *fp, LzHeader *hdr, size_t header_size, unsigned int *h
             if (verbose_listing && verbose > 1) printf("     < UNIX user name >\n");
 #endif
             /* UNIX user name */
-            i = (int)get_bytes(hdr->user, (size_t)(header_size-n), sizeof(hdr->user)-1);
+            i = (int)get_bytes(hdr->user, (int)payload, sizeof(hdr->user)-1);
             hdr->user[i] = '\0';
             break;
         case 0x54:
@@ -762,7 +854,8 @@ get_extended_header(FILE *fp, LzHeader *hdr, size_t header_size, unsigned int *h
             if (verbose_listing && verbose > 1) printf("     < UNIX last modifed time (time_t) >\n");
 #endif
             /* UNIX last modified time */
-            hdr->unix_last_modified_stamp = (time_t) get_longword();
+            if (payload >= 4)
+                hdr->unix_last_modified_stamp = (time_t) get_longword();
             break;
         default:
             /* other headers */
@@ -786,9 +879,12 @@ get_extended_header(FILE *fp, LzHeader *hdr, size_t header_size, unsigned int *h
                      (level 3 on UNLHA32) */
             if (verbose)
                 warning("unknown extended header 0x%02x", ext_type);
-            skip_bytes((size_t)(header_size - n));
+            skip_bytes((int)payload);
             break;
         }
+
+        /* 次サイズ語の先頭（拡張の終端 - 次サイズ語の幅）へ読取り位置をそろえる。 */
+        get_ptr = data + header_size - size_width;
 
         if (hcrc)
             *hcrc = calccrc(*hcrc, data, (unsigned int)header_size);
@@ -797,6 +893,7 @@ get_extended_header(FILE *fp, LzHeader *hdr, size_t header_size, unsigned int *h
             whole_size += header_size = get_word();
         else
             whole_size += header_size = get_longword();
+        whole_total += header_size;
     }
 
     /* concatenate dirname and filename */
@@ -1049,7 +1146,12 @@ get_header_level1(FILE *fp, LzHeader *hdr, char *data)
         skip_bytes(dummy); /* skip old style extend header */
 
     extend_size = get_word();
-    extend_size = get_extended_header(fp, hdr, extend_size, 0);
+    /*
+     * level 1 の packed_size は拡張ヘッダー長 + 本文長なので、拡張の合計はそれを超えない
+     * （超えると下の差引きで本文長が負になる）。基本ヘッダーの値を上限にする。
+     */
+    extend_size = get_extended_header(fp, hdr, extend_size, 0,
+                                      (unsigned long long)(unsigned long)hdr->packed_size);
     if (extend_size == -1)
         return FALSE;
 
@@ -1137,7 +1239,12 @@ get_header_level2(FILE *fp, LzHeader *hdr, char *data)
     INITIALIZE_CRC(hcrc);
     hcrc = calccrc(hcrc, data, get_ptr - data);
 
-    extend_size = get_extended_header(fp, hdr, extend_size, &hcrc);
+    /*
+     * 下の padding 照合（0 か 1）と同じ基準で、拡張の合計は header_size - 26 を超えない。
+     * remain_size >= 0 は上で確認済み。
+     */
+    extend_size = get_extended_header(fp, hdr, extend_size, &hcrc,
+                                      (unsigned long long)remain_size);
     if (extend_size == -1)
         return FALSE;
 
@@ -1226,7 +1333,12 @@ get_header_level3(FILE *fp, LzHeader *hdr, char *data)
     INITIALIZE_CRC(hcrc);
     hcrc = calccrc(hcrc, data, get_ptr - data);
 
-    extend_size = get_extended_header(fp, hdr, extend_size, &hcrc);
+    /*
+     * 下の padding 照合（0 だけ許可）と同じ基準で、拡張の合計は header_size - 32 を超えない。
+     * remain_size >= 0 は上で確認済み。
+     */
+    extend_size = get_extended_header(fp, hdr, extend_size, &hcrc,
+                                      (unsigned long long)remain_size);
     if (extend_size == -1)
         return FALSE;
 
@@ -2168,6 +2280,8 @@ write_header(FILE *fp, LzHeader *hdr)
                      archive_kanji_code,
                      system_delim, archive_delim, filename_case);
 
+    /* 以降の put_* は data の終端を越えない（put_header_byte 参照）。 */
+    put_end = data + sizeof(data);
     switch (hdr->header_level) {
     case 0:
         header_size = write_header_level0(data, hdr, pathname);
@@ -2179,9 +2293,11 @@ write_header(FILE *fp, LzHeader *hdr)
         header_size = write_header_level2(data, hdr, pathname, directory_override);
         break;
     default:
-        error("Unknown header (level %x)", (unsigned char)data[I_HEADER_LEVEL]);
+        put_end = NULL;
+        error("Unknown header (level %x)", (unsigned char)hdr->header_level);
         exit(1);
     }
+    put_end = NULL;
 
     if (Lha_WriteCompressionData(data, header_size, 1, fp) == 0)
         fatal_error("Cannot write to temporary file");

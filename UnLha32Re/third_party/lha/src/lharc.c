@@ -713,10 +713,13 @@ main(int argc, char *argv[])
         exit(2);
     }
 
+#ifndef LHA_LIBRARY
+    /* "-"（標準出力への書庫出力）は CLI だけの特例。DLL では通常のファイル名として扱う。 */
     if (!strcmp(archive_name, "-")) {
         if (!isatty(1) && cmd == CMD_ADD)
             quiet = TRUE;
     }
+#endif
 
     /* target file name */
     if (get_filename_from_stdin) {
@@ -1447,6 +1450,12 @@ open_old_archive()
     char           *p = NULL, *ext, *ext2;
     static char expanded_archive_name[FILENAME_LENGTH];
 
+#ifndef LHA_LIBRARY
+    /*
+     * 上流の CLI では書庫名 "-" が標準入力を意味する。DLL（LHA_LIBRARY）ではホストの
+     * 標準入力を書庫として読んではならず、原版どおり "-" という名前の通常ファイルとして
+     * 扱うため、この特例を CLI ビルドに限定する。
+     */
     if (!strcmp(archive_name, "-")) {
         if (cmd == CMD_EXTRACT || cmd == CMD_LIST) {
 #if defined(__MINGW32__) || defined(__DJGPP__)
@@ -1457,6 +1466,7 @@ open_old_archive()
         else
             return NULL;
     }
+#endif /* !LHA_LIBRARY */
 
     ext2 = strrchr(archive_name, '.');
     if (ext2) {

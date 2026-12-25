@@ -264,6 +264,7 @@ using FnConfigA = BOOL(WINAPI*)(HWND, LPSTR, int);
 using FnConfigW = BOOL(WINAPI*)(HWND, LPWSTR, int);
 using FnExtractMemW = int(WINAPI*)(HWND, LPCWSTR, LPBYTE, DWORD, time_t*, LPWORD, LPDWORD);
 using FnCompressMemW = int(WINAPI*)(HWND, LPCWSTR, const LPBYTE, DWORD, const time_t*, const LPWORD, LPDWORD);
+using FnCompressMemA = int(WINAPI*)(HWND, LPCSTR, const LPBYTE, DWORD, const time_t*, const LPWORD, LPDWORD);
 using FnSetEnum = BOOL(WINAPI*)(UNLHA_WND_ENUMMEMBPROC);
 using FnSetEnum64 = BOOL(WINAPI*)(UNLHA_WND_ENUMMEMBPROC, DWORD);
 using FnSetOwnerEx = BOOL(WINAPI*)(HWND, LPARCHIVERPROC);
@@ -1749,7 +1750,7 @@ int run_archive_tail_probe(const wchar_t* dll_path, const wchar_t* archive_path,
                     throw std::runtime_error("archive tail: cannot encode memory command");
                 for (const DWORD capacity : {0U, 1U, 64U}) {
                     unsigned char buffer[80];
-                    std::fill(std::begin(buffer), std::end(buffer), 0xcc);
+                    std::fill(std::begin(buffer), std::end(buffer), static_cast<unsigned char>(0xcc));
                     DWORD written = 123456;
                     time_t timestamp = 123456;
                     WORD attributes = 12345;
@@ -1994,7 +1995,7 @@ int run_attribute_probe(const wchar_t* dll_path, const wchar_t* archive_path, co
             std::vector<char> encoded(size);
             WideCharToMultiByte(CP_UTF8, 0, command.c_str(), -1, encoded.data(), size, nullptr, nullptr);
             unsigned char buffer[4096];
-            std::fill(std::begin(buffer), std::end(buffer), 0xcc);
+            std::fill(std::begin(buffer), std::end(buffer), static_cast<unsigned char>(0xcc));
             time_t timestamp = 123456;
             WORD attributes = 0xabcd;
             DWORD written = 123456;
@@ -2868,7 +2869,7 @@ int run_memory_state_probe(const wchar_t* dll_path, const wchar_t* archive_path)
     const auto invoke = [&](const char* label, const wchar_t* command, const DWORD capacity,
                              const bool null_buffer = false) {
         unsigned char buffer[64];
-        std::fill(std::begin(buffer), std::end(buffer), 0xcc);
+        std::fill(std::begin(buffer), std::end(buffer), static_cast<unsigned char>(0xcc));
         DWORD written = 123456;
         time_t timestamp = 123456;
         WORD attributes = 12345;
@@ -3998,6 +3999,39 @@ int run_command_probe(const wchar_t* dll_path, const wchar_t* command, const HWN
     std::cout << "win32-error=" << win32_error << '\n';
     std::cout << "compat-error=" << compat_error << '\n';
     std::cout << "compat-system-error=" << system_error << '\n';
+    return 0;
+}
+
+// 既存の保存先へ written 付きで UnlhaCompressMemW を呼び、ホストが戻ること（exit しないこと）を確認する。
+int run_compress_mem_written_probe(const wchar_t* dll_path, const wchar_t* command) {
+    Module module(dll_path);
+    const time_t timestamp = 1704164646;
+    WORD attributes = FILE_ATTRIBUTE_ARCHIVE;
+    DWORD written = 0x12345678U;
+    unsigned char data[] = {'p', 'r', 'o', 'b', 'e'};
+    const int result = proc<FnCompressMemW>(module.handle, "UnlhaCompressMemW")(
+        nullptr, command, data, static_cast<DWORD>(sizeof(data)), &timestamp, &attributes, &written);
+    std::cout << "result=" << result << '\n';
+    std::cout << "written=" << written << '\n';
+    return 0;
+}
+
+// A 版の written は、保存先が SFX のとき実際の出力先（拡張子を .lzh に替えた書庫）から求める。
+int run_compress_mem_written_probe_a(const wchar_t* dll_path, const wchar_t* command) {
+    Module module(dll_path);
+    char narrow[MAX_PATH * 4]{};
+    if (!WideCharToMultiByte(932, WC_NO_BEST_FIT_CHARS, command, -1, narrow,
+                             static_cast<int>(sizeof(narrow)), nullptr, nullptr)) {
+        throw std::runtime_error("command is not representable in CP932");
+    }
+    const time_t timestamp = 1704164646;
+    WORD attributes = FILE_ATTRIBUTE_ARCHIVE;
+    DWORD written = 0x12345678U;
+    unsigned char data[] = {'p', 'r', 'o', 'b', 'e'};
+    const int result = proc<FnCompressMemA>(module.handle, "UnlhaCompressMemA")(
+        nullptr, narrow, data, static_cast<DWORD>(sizeof(data)), &timestamp, &attributes, &written);
+    std::cout << "result=" << result << '\n';
+    std::cout << "written=" << written << '\n';
     return 0;
 }
 
@@ -8081,6 +8115,12 @@ int wmain(int argc, wchar_t** argv) {
         if (argc == 4 && std::wcscmp(argv[1], L"--command-probe") == 0) {
             return run_command_probe(argv[2], argv[3]);
         }
+        if (argc == 4 && std::wcscmp(argv[1], L"--compress-mem-written-probe") == 0) {
+            return run_compress_mem_written_probe(argv[2], argv[3]);
+        }
+        if (argc == 4 && std::wcscmp(argv[1], L"--compress-mem-written-probe-a") == 0) {
+            return run_compress_mem_written_probe_a(argv[2], argv[3]);
+        }
         if (argc == 4 && std::wcscmp(argv[1], L"--signal-handler-probe") == 0) {
             return run_signal_handler_probe(argv[2], argv[3]);
         }
@@ -8280,6 +8320,8 @@ int wmain(int argc, wchar_t** argv) {
                          "       CompatibilityTests --memory-failure-stress <dll> <damaged-huffman-archive>\n"
                          "       CompatibilityTests --config-dialog-probe <dll> <mode> <cancel|ok|expand|main:ids|local:ids|local-save:ids> <a|w|anull|wnull>\n"
                          "       CompatibilityTests --command-probe <dll> <wide-command-line>\n"
+                         "       CompatibilityTests --compress-mem-written-probe <dll> <memory-command-line>\n"
+                         "       CompatibilityTests --compress-mem-written-probe-a <dll> <memory-command-line>\n"
                          "       CompatibilityTests --signal-handler-probe <dll> <wide-command-line>\n"
                          "       CompatibilityTests --concurrent-entry-probe <dll> <archive> <workers> <iterations>\n"
                          "       CompatibilityTests --compression-move-probe <dll> <command> <archive> <observe|deny>\n"
