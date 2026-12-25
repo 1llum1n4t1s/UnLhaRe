@@ -642,7 +642,7 @@ fn rename_staged_no_replace(
     // SAFETY: 配列は構造体の整列と可変長UTF-16名の容量を満たし、
     // ディレクトリとファイルのハンドルは同期呼び出しの終了まで有効。
     unsafe {
-        (*info).Anonymous.ReplaceIfExists = false;
+        (*info).Anonymous.ReplaceIfExists = 0;
         (*info).RootDirectory = parent.as_raw_handle();
         (*info).FileNameLength = u32::try_from(name_bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename is too long"))?;
