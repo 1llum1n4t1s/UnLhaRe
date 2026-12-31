@@ -641,4 +641,4 @@ literal・pos_special・align・near_sel・near_sign・near_gap の符号は met
 - サイズ（16入力、7-Zip 比）：hdfs 0.9614→0.8737、bgl 0.9325→0.8041、dblp 0.8776→0.8625。method 4 を選ぶ frame がない9入力は revision 17 と byte 数が同じで、どの入力も revision 17 より大きくならない。
 - 展開（hdfs、4 thread の `lhc-extract`、他の負荷のない時間の中央値）：revision 17 の 314ms に対し 360ms（+14.6%）、1 thread の `lhc-test` は 632ms に対し 724ms（+14.6%）。method 4 を選ぶ frame の割合で変わる：bgl は 622→404ms（−35%。revision 17 が混合の method 2 で遅い入力）、dblp は 614→596ms（−3%）。いずれも method 4 を全 frame に固定した書庫での比較。原因は記号ごとの行の位置の更新で（hdfs の 1 thread で +57ms）、確率表の拡大は +20ms。
 - 実装の工夫（形式は変えない）：行の位置の更新を 16 byte 単位で分岐なしに行う（x86_64 は SSE2、ほかは 128bit 整数）、制御記号の確率を (`lc`, state) ごとに 32 byte に整列した 1 組に並べる、更新を各記号の経路で即時に行う。
-- 既知の制限：展開は hdfs で revision 17 比 +14.6%（目標 +3%、最低線 +10% には届かない）。ARM64（NEON）の経路は未検証（汎用の 128bit 整数版を使う。x86_64 では SSE2 版との一致を単体試験で確認）。
+- 既知の制限：展開は hdfs で revision 17 比 +14.6%（目標 +3%、最低線 +10% には届かない）。ARM64 はネイティブの試験が CI で通っているが、速度は未測定（汎用の 128bit 整数版を使う。x86_64 では SSE2 版との一致を単体試験で確認）。

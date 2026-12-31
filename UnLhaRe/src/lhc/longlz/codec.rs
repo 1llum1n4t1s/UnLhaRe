@@ -587,7 +587,6 @@ pub fn decode_segment<const NEAR: bool, const WIDE: bool, const LIT: u8, const L
 /// 最適parseの1節点。back は LIT、rep 番号（0..4）、または 距離-1 + 4。
 #[derive(Clone, Copy)]
 struct Opt {
-    price: u32,
     pos_prev: u32,
     back: u32,
     state: u8,
@@ -601,6 +600,58 @@ struct Opt {
 
 const LIT: u32 = u32::MAX;
 const INF: u32 = u32::MAX / 2;
+
+/// 同じ記号の長さ違いの区間をまとめて緩和する。各 i で `base + table[i]` が `price[i]` より小さいときだけ
+/// 置き換えて `take(i)` を呼ぶ（i の昇順。1 件ずつの比較と同じ結果）。価格は `INF` 以下、候補は 2^31 未満。
+#[inline(always)]
+fn relax(price: &mut [u32], table: &[u32], base: u32, mut take: impl FnMut(usize)) {
+    assert_eq!(price.len(), table.len());
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    while i + 4 <= price.len() {
+        use std::arch::x86_64::{
+            _mm_add_epi32, _mm_and_si128, _mm_andnot_si128, _mm_castsi128_ps, _mm_cmpgt_epi32,
+            _mm_loadu_si128, _mm_movemask_ps, _mm_or_si128, _mm_set1_epi32, _mm_storeu_si128,
+        };
+        // SAFETY: i + 4 <= price.len() = table.len()（上の assert）なので、4 要素（16byte）の読み書きは
+        // 両 slice の内側。loadu・storeu は整列を要しない。SSE2 は x86_64 の必須機能。
+        // 比較は符号つきだが、両辺とも 2^31 未満なので符号なしの大小と同じ。
+        let mut mask = unsafe {
+            let new = _mm_add_epi32(
+                _mm_loadu_si128(table.as_ptr().add(i).cast()),
+                _mm_set1_epi32(base as i32),
+            );
+            let old = _mm_loadu_si128(price.as_ptr().add(i).cast());
+            let lower = _mm_cmpgt_epi32(old, new);
+            let mask = _mm_movemask_ps(_mm_castsi128_ps(lower)) as u32;
+            if mask != 0 {
+                let min = _mm_or_si128(_mm_and_si128(lower, new), _mm_andnot_si128(lower, old));
+                _mm_storeu_si128(price.as_mut_ptr().add(i).cast(), min);
+            }
+            mask
+        };
+        while mask != 0 {
+            take(i + mask.trailing_zeros() as usize);
+            mask &= mask - 1;
+        }
+        i += 4;
+    }
+    for (k, (p, &t)) in price[i..].iter_mut().zip(&table[i..]).enumerate() {
+        if base + t < *p {
+            *p = base + t;
+            take(i + k);
+        }
+    }
+}
+
+/// `relax` が置き換えた節点の路（単独の記号）。
+#[inline(always)]
+fn set_path(o: &mut Opt, pos_prev: u32, back: u32) {
+    o.pos_prev = pos_prev;
+    o.back = back;
+    o.combo = 0;
+}
 /// 1回の最適parseで先読みする最大の位置数。
 const OPTS: usize = 1 << 12;
 /// 価格表を作り直す間隔（符号化した記号数）。
@@ -680,6 +731,8 @@ pub struct Encoder<'a, F: Finder, R: Coder = RangeEnc> {
     /// slot の文脈の行数（wide なら 8、そうでなければ 4）。
     rows: usize,
     since_refresh: u32,
+    /// 節点ごとの最良の価格（長さ違いの緩和を SIMD でまとめるため、`opts` と分けて持つ）。
+    price: Vec<u32>,
     opts: Vec<Opt>,
     first: Vec<Match>,
     cur_matches: Vec<Match>,
@@ -751,9 +804,9 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
             wide: s.wide,
             rows: if s.wide { 8 } else { 4 },
             since_refresh: 0,
+            price: vec![INF; OPTS + 1],
             opts: vec![
                 Opt {
-                    price: INF,
                     pos_prev: 0,
                     back: LIT,
                     state: 0,
@@ -861,6 +914,20 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
             wide_row(len - 2)
         } else {
             (len - 2).min(3)
+        }
+    }
+
+    /// len と同じ行（`row_of`）が続く最後の長さ。
+    #[inline(always)]
+    fn row_last(&self, len: usize) -> usize {
+        match len - 2 {
+            v @ 0..=2 => v + 2,
+            _ if !self.wide => usize::MAX,
+            3 => 5,
+            4..=5 => 7,
+            6..=9 => 11,
+            10..=21 => 23,
+            _ => usize::MAX,
         }
     }
 
@@ -1052,7 +1119,23 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
         (self.room(pos, rep) > 0).then(|| self.data[pos - rep as usize - 1])
     }
 
+    /// pos の先頭 2 byte が距離 rep+1 の参照元と違うか。違えば共通長は 2 未満で、parse はどれも使わないので、
+    /// 規則の範囲や共通長を測らずに済む（測れない位置では false）。
+    #[inline(always)]
+    fn head_differs(&self, pos: usize, rep: u32) -> bool {
+        let r = rep as usize;
+        r < pos
+            && self
+                .data
+                .get(pos..pos + 2)
+                .is_some_and(|head| head != &self.data[pos - r - 1..pos - r + 1])
+    }
+
+    /// pos から距離 rep+1 の参照元との共通長（規則と limit で切り詰める）。2 未満のときは 0 を返すことがある。
     fn rep_len_at(&self, pos: usize, rep: u32, limit: usize) -> usize {
+        if self.head_differs(pos, rep) {
+            return 0;
+        }
         let room = self.room(pos, rep);
         if room == 0 {
             return 0;
@@ -1269,8 +1352,8 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
         }
         let ps = pos & PB_MASK;
         let pr = &self.pr;
+        self.price[0] = 0;
         self.opts[0] = Opt {
-            price: 0,
             pos_prev: 0,
             back: LIT,
             state: state as u8,
@@ -1279,9 +1362,9 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
             pos_prev2: 0,
             back_prev2: 0,
         };
+        self.price[1] = pr.bit(self.m.is_match[state * POS_STATES + ps], 0)
+            + self.lit_price(pos, state, match_byte);
         self.opts[1] = Opt {
-            price: pr.bit(self.m.is_match[state * POS_STATES + ps], 0)
-                + self.lit_price(pos, state, match_byte),
             pos_prev: 0,
             back: LIT,
             state: 0,
@@ -1294,8 +1377,8 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
         let rep_match_price = match_price + pr.bit(self.m.is_rep[state], 1);
         if match_byte == Some(cur_byte) {
             let p = rep_match_price + self.short_price(state, ps);
-            if p < self.opts[1].price {
-                self.opts[1].price = p;
+            if p < self.price[1] {
+                self.price[1] = p;
                 self.opts[1].back = 0;
             }
         }
@@ -1304,20 +1387,13 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
             self.path.push((1, self.opts[1].back));
             return;
         }
-        for opt in &mut self.opts[2..=len_end] {
-            opt.price = INF;
-        }
+        self.price[2..=len_end].fill(INF);
         for (i, &rl) in rep_lens.iter().enumerate() {
             if rl < 2 {
                 continue;
             }
             let base = rep_match_price + self.rep_price(i, state, ps);
-            for l in 2..=rl {
-                let p = base + self.rep_len_prices[ps][l - 2];
-                if p < self.opts[l].price {
-                    self.set(l, p, 0, i as u32);
-                }
-            }
+            self.relax_rep(0, rl, base, ps, i as u32);
         }
         let normal = match_price + self.pr.bit(self.m.is_rep[state], 0);
         let start = if rep_lens[0] >= 2 { rep_lens[0] + 1 } else { 2 };
@@ -1326,19 +1402,14 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
             while (self.first[k].len as usize) < start {
                 k += 1;
             }
-            let mut dc = self.dist_costs(state, self.first[k].dist, &reps);
-            for l in start..=main_len {
+            let mut l = start;
+            while l <= main_len {
                 let m = self.first[k];
-                let p = normal + self.len_prices[ps][l - 2] + dc[self.row_of(l)];
-                if p < self.opts[l].price {
-                    self.set(l, p, 0, m.dist + 4);
-                }
-                if l == m.len as usize {
-                    k += 1;
-                    if l < main_len {
-                        dc = self.dist_costs(state, self.first[k].dist, &reps);
-                    }
-                }
+                let dc = self.dist_costs(state, m.dist, &reps);
+                let to = (m.len as usize).min(main_len);
+                self.relax_match(0, (l, to), normal, ps, &dc, m.dist + 4);
+                l = to + 1;
+                k += 1;
             }
         }
 
@@ -1409,14 +1480,14 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
                 len_end = cur;
                 break;
             }
-            let cur_price = self.opts[cur].price;
+            let cur_price = self.price[cur];
             let ps = p & PB_MASK;
             let cur_byte = data[p];
             let match_byte = self.match_byte(p, r[0]);
             let lit = cur_price
                 + self.pr.bit(self.m.is_match[st * POS_STATES + ps], 0)
                 + self.lit_price(p, st, match_byte);
-            let next_is_lit = lit < self.opts[cur + 1].price;
+            let next_is_lit = lit < self.price[cur + 1];
             if next_is_lit {
                 self.set(cur + 1, lit, cur as u32, LIT);
             }
@@ -1426,7 +1497,7 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
                 && !(self.opts[cur + 1].pos_prev as usize == cur && self.opts[cur + 1].back == 0)
             {
                 let sp = rep_match_price + self.short_price(st, ps);
-                if sp <= self.opts[cur + 1].price {
+                if sp <= self.price[cur + 1] {
                     self.set(cur + 1, sp, cur as u32, 0);
                 }
             }
@@ -1446,7 +1517,7 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
                         + self.rep0_long_price(l2, st2, psn);
                     let off = cur + 1 + l2;
                     self.extend(&mut len_end, off);
-                    if price < self.opts[off].price {
+                    if price < self.price[off] {
                         self.set_combo(off, price, cur, None);
                     }
                 }
@@ -1460,15 +1531,10 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
                 }
                 while len_end < cur + rl {
                     len_end += 1;
-                    self.opts[len_end].price = INF;
+                    self.price[len_end] = INF;
                 }
                 let base = rep_match_price + self.rep_price(i, st, ps);
-                for l in 2..=rl {
-                    let pr = base + self.rep_len_prices[ps][l - 2];
-                    if pr < self.opts[cur + l].price {
-                        self.set(cur + l, pr, cur as u32, i as u32);
-                    }
-                }
+                self.relax_rep(cur, rl, base, ps, i as u32);
                 if i == 0 {
                     start_len = rl + 1;
                 }
@@ -1490,7 +1556,7 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
                             + self.rep0_long_price(l2, st3, psn);
                         let off = cur + rl + 1 + l2;
                         self.extend(&mut len_end, off);
-                        if price < self.opts[off].price {
+                        if price < self.price[off] {
                             self.set_combo(off, price, cur + rl, Some((cur, i as u32)));
                         }
                     }
@@ -1501,48 +1567,45 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
                 let normal = match_price + self.pr.bit(self.m.is_rep[st], 0);
                 while len_end < cur + nl {
                     len_end += 1;
-                    self.opts[len_end].price = INF;
+                    self.price[len_end] = INF;
                 }
                 let mut k = 0;
                 while (self.cur_matches[k].len as usize) < start_len {
                     k += 1;
                 }
-                let mut dc = self.dist_costs(st, self.cur_matches[k].dist, &r);
-                for l in start_len..=nl {
+                let mut from = start_len;
+                while from <= nl {
                     let m = self.cur_matches[k];
-                    let pr = normal + self.len_prices[ps][l - 2] + dc[self.row_of(l)];
-                    if pr < self.opts[cur + l].price {
-                        self.set(cur + l, pr, cur as u32, m.dist + 4);
-                    }
-                    if l == m.len as usize {
-                        if l + 1 < avail {
-                            // 一致の後に literal、さらに同じ距離（rep0 になる）で続く連結記号。
-                            let l2 = self.tail_rep0(p + l, m.dist, avail - l);
-                            if l2 >= 2 {
-                                let q = p + l;
-                                let st2 = match_next(st);
-                                let psq = q & PB_MASK;
-                                let st3 = lit_next(st2);
-                                let psn = (q + 1) & PB_MASK;
-                                let price = pr
-                                    + self.pr.bit(self.m.is_match[st2 * POS_STATES + psq], 0)
-                                    + self.lit_price(q, st2, self.match_byte(q, m.dist))
-                                    + self.pr.bit(self.m.is_match[st3 * POS_STATES + psn], 1)
-                                    + self.pr.bit(self.m.is_rep[st3], 1)
-                                    + self.rep0_long_price(l2, st3, psn);
-                                let off = cur + l + 1 + l2;
-                                self.extend(&mut len_end, off);
-                                if price < self.opts[off].price {
-                                    self.set_combo(off, price, cur + l, Some((cur, m.dist + 4)));
-                                }
+                    let dc = self.dist_costs(st, m.dist, &r);
+                    let l = (m.len as usize).min(nl);
+                    self.relax_match(cur, (from, l), normal, ps, &dc, m.dist + 4);
+                    // 一致の長さの終端まで届いたときだけ、後ろに続く連結記号を調べる。
+                    if l == m.len as usize && l + 1 < avail {
+                        // 一致の後に literal、さらに同じ距離（rep0 になる）で続く連結記号。
+                        let l2 = self.tail_rep0(p + l, m.dist, avail - l);
+                        if l2 >= 2 {
+                            let q = p + l;
+                            let st2 = match_next(st);
+                            let psq = q & PB_MASK;
+                            let st3 = lit_next(st2);
+                            let psn = (q + 1) & PB_MASK;
+                            let price = normal
+                                + self.len_prices[ps][l - 2]
+                                + dc[self.row_of(l)]
+                                + self.pr.bit(self.m.is_match[st2 * POS_STATES + psq], 0)
+                                + self.lit_price(q, st2, self.match_byte(q, m.dist))
+                                + self.pr.bit(self.m.is_match[st3 * POS_STATES + psn], 1)
+                                + self.pr.bit(self.m.is_rep[st3], 1)
+                                + self.rep0_long_price(l2, st3, psn);
+                            let off = cur + l + 1 + l2;
+                            self.extend(&mut len_end, off);
+                            if price < self.price[off] {
+                                self.set_combo(off, price, cur + l, Some((cur, m.dist + 4)));
                             }
                         }
-                        k += 1;
-                        if k == self.cur_matches.len() {
-                            break;
-                        }
-                        dc = self.dist_costs(st, self.cur_matches[k].dist, &r);
                     }
+                    from = l + 1;
+                    k += 1;
                 }
             }
         }
@@ -1573,25 +1636,60 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
     fn extend(&mut self, len_end: &mut usize, off: usize) {
         while *len_end < off {
             *len_end += 1;
-            self.opts[*len_end].price = INF;
+            self.price[*len_end] = INF;
         }
     }
 
     /// 単独の記号で節点 i へ至る路を記録する。
     #[inline(always)]
     fn set(&mut self, i: usize, price: u32, pos_prev: u32, back: u32) {
-        let o = &mut self.opts[i];
-        o.price = price;
-        o.pos_prev = pos_prev;
-        o.back = back;
-        o.combo = 0;
+        self.price[i] = price;
+        set_path(&mut self.opts[i], pos_prev, back);
+    }
+
+    /// 節点 cur からの rep（番号 back）の長さ 2..=rl を緩和する。base は長さの符号を除いた価格。
+    #[inline(always)]
+    fn relax_rep(&mut self, cur: usize, rl: usize, base: u32, ps: usize, back: u32) {
+        let opts = &mut self.opts[cur + 2..=cur + rl];
+        relax(
+            &mut self.price[cur + 2..=cur + rl],
+            &self.rep_len_prices[ps][..rl - 1],
+            base,
+            |i| set_path(&mut opts[i], cur as u32, back),
+        );
+    }
+
+    /// 節点 cur からの通常一致（距離の記号 back）の長さ from..=to を緩和する。距離の価格 dc は
+    /// 長さの行で変わるので、同じ行の区間ごとにまとめる。
+    #[inline(always)]
+    fn relax_match(
+        &mut self,
+        cur: usize,
+        (mut from, to): (usize, usize),
+        normal: u32,
+        ps: usize,
+        dc: &[u32; 8],
+        back: u32,
+    ) {
+        while from <= to {
+            let end = self.row_last(from).min(to);
+            let base = normal + dc[self.row_of(from)];
+            let opts = &mut self.opts[cur + from..=cur + end];
+            relax(
+                &mut self.price[cur + from..=cur + end],
+                &self.len_prices[ps][from - 2..=end - 2],
+                base,
+                |i| set_path(&mut opts[i], cur as u32, back),
+            );
+            from = end + 1;
+        }
     }
 
     /// 連結記号（[前の記号] + literal + rep0 長さ len2）で節点 i へ至る路を記録する。
     #[inline(always)]
     fn set_combo(&mut self, i: usize, price: u32, lit_at: usize, prev2: Option<(usize, u32)>) {
+        self.price[i] = price;
         let o = &mut self.opts[i];
-        o.price = price;
         o.pos_prev = lit_at as u32 + 1;
         o.back = 0;
         match prev2 {
@@ -1620,6 +1718,9 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
             return 0;
         }
         let q = pos + 1;
+        if self.head_differs(q, rep) {
+            return 0;
+        }
         let slot = ((q as u32 ^ rep.rotate_left(16)).wrapping_mul(0x9E37_79B1)
             >> (32 - TAIL_MEMO_BITS)) as usize;
         let e = self.tail_memo[slot];
@@ -1763,5 +1864,44 @@ pub(super) mod sym {
             }
         }
         rc.finish()
+    }
+}
+
+#[cfg(test)]
+mod relax_tests {
+    use super::{INF, relax};
+
+    /// まとめて緩和する版は、1 件ずつの比較と同じ価格になり、置き換えた位置を昇順に同じだけ知らせる。
+    /// 長さ 0..=40（4 件区切りと端数）、同価格（置き換えない）、`INF` を含める。
+    #[test]
+    fn relax_matches_one_by_one_comparison() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        for len in 0..=40usize {
+            for _ in 0..50 {
+                let base = next(100);
+                let table: Vec<u32> = (0..len).map(|_| next(8)).collect();
+                let price: Vec<u32> = (0..len)
+                    .map(|_| if next(4) == 0 { INF } else { next(108) })
+                    .collect();
+                let mut want = price.clone();
+                let mut wanted = Vec::new();
+                for (i, p) in want.iter_mut().enumerate() {
+                    if base + table[i] < *p {
+                        *p = base + table[i];
+                        wanted.push(i);
+                    }
+                }
+                let mut got = price;
+                let mut taken = Vec::new();
+                relax(&mut got, &table, base, |i| taken.push(i));
+                assert_eq!((got, taken), (want, wanted), "len {len}");
+            }
+        }
     }
 }
