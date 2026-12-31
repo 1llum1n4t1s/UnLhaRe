@@ -4,7 +4,7 @@
 
 このリポジトリは、実装も試験入口も独立した2つのLHAライブラリを持つ。
 
-- **近代化版 `UnLhaRe/`**: Rust 1.100.1 / edition 2024。Windows x64/ARM64とmacOS ARM64を対象とし、旧x86 ABIを引き継がない。Rust API・UTF-8 C ABI・.NET（NuGet `Kagayoi.UnLhaRe`）・CLIを提供する。利用手順と機能境界は [新版README](UnLhaRe/README.md)。
+- **近代化版 `UnLhaRe/`**: Rust 1.101.0 / edition 2024。Windows x64/ARM64とmacOS ARM64を対象とし、旧x86 ABIを引き継がない。Rust API・UTF-8 C ABI・.NET（NuGet `Kagayoi.UnLhaRe`）・CLIを提供する。利用手順と機能境界は [新版README](UnLhaRe/README.md)。
 - **互換版 `UnLha32Re/`**: UNLHA32.DLL 3.00.0.5 の x86 ABI と観測可能な動作を再現する Windows DLL `UNLHA32RE.DLL`。完全互換は目標であり、全入力・全副作用の一致を示すものではない。確認範囲・既知の差異・データ保護上の例外は [プロジェクト README](UnLha32Re/README.md) が正本。
 
 元のx86ソースやDLLを近代化版へリンクしない。
@@ -16,7 +16,7 @@
 独自高圧縮形式LHCは `src/lhc/` にLHAの経路と独立して統合し、製品からexperimentsへのpath依存を持たない。既定はrevision 1（MDL）で、他のrevisionは明示指定の開発用候補であり、7-Zip比の総合目標は未達。
 
 - [並列展開・作成パイプライン](docs/design/lhc-parallel-pipeline.md): worker数に依存しない書庫byteと、書庫順のCRC・公開。
-- [実験用 archive revision](docs/design/lhc-experimental-revisions.md): revision 2〜17の候補（LZ、KRS、G32、Delta16、PPMII、長距離LZ）とメモリ例外。
+- [実験用 archive revision](docs/design/lhc-experimental-revisions.md): revision 2〜18の候補（LZ、KRS、G32、Delta16、PPMII、長距離LZ）とメモリ例外。
   - [ブロック単位試行 revision](docs/design/lhc-block-trial-revisions.md): revision 2〜8のblock単位候補試行。
   - [PPMIIテキスト候補](docs/design/lhc-portfolio-ppm.md): revision 11の`LPM1BLK`。
   - [長距離LZ](docs/design/lhc-long-range-lz.md): revision 12〜18の`LLZ1BLK`（18は行の中の位置の文脈を使うmethod 4）と大きなentryのメモリ例外。
