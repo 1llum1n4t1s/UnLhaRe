@@ -2,7 +2,7 @@
 
 `LongRangeFarTrial`は[長距離LZ](lhc-long-range-lz.md)の参照距離を128MiB未満へ広げる。frame revisionは6で、bit列とmethodは[revision 16](lhc-literal-mixing.md)のframe revision 5と同じ。
 
-窓は形式の値`Layout.window`（revision 12〜16は64MiB、17は128MiB）で、復号の距離検査と履歴の保持（`history_start`、窓＋wave＝136MiB）はこれに従う。
+窓は形式の値`Layout.window`（revision 12〜16は64MiB、17〜19は128MiB）で、復号の距離検査と履歴の保持（`history_start`、窓＋wave＝136MiB）はこれに従う。
 
 ## 作成のmemory計画
 
