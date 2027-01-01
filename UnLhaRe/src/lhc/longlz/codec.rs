@@ -303,6 +303,87 @@ pub fn decode_segment<const NEAR: bool, const WIDE: bool, const LIT: u8, const L
     scope: &Scope,
     window: usize,
 ) -> Result<(), &'static str> {
+    decode_runs::<NEAR, WIDE, LIT, LINE>(body, base, own, scope, window, &RawChunks::NONE)
+}
+
+pub const RAW_CHUNK: usize = 16 << 10;
+pub const RAW_TABLE_BYTES: usize = 32;
+const RAW_PERCENT: usize = 98;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawTable(pub [u8; RAW_TABLE_BYTES]);
+
+impl RawTable {
+    pub const EMPTY: Self = Self([0; RAW_TABLE_BYTES]);
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::EMPTY
+    }
+
+    pub fn contains(&self, index: usize) -> bool {
+        self.0
+            .get(index / 8)
+            .is_some_and(|b| (b >> (index % 8)) & 1 != 0)
+    }
+
+    pub fn insert(&mut self, index: usize) {
+        self.0[index / 8] |= 1 << (index % 8);
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.iter().map(|b| b.count_ones() as usize).sum()
+    }
+
+    fn coded_end(&self, from: usize, size: usize) -> usize {
+        if self.is_empty() {
+            return size;
+        }
+        let mut index = from / RAW_CHUNK;
+        while index * RAW_CHUNK < size && !self.contains(index) {
+            index += 1;
+        }
+        (index * RAW_CHUNK).min(size)
+    }
+
+    fn coded_runs(&self, scope: &Scope) -> Vec<(usize, usize)> {
+        let size = scope.end - scope.seg_start;
+        let mut runs = Vec::new();
+        let mut from = 0;
+        while from < size {
+            let to = self.coded_end(from, size);
+            if to > from {
+                runs.push((scope.seg_start + from, scope.seg_start + to));
+            }
+            from = to;
+            while from < size && self.contains(from / RAW_CHUNK) {
+                from += RAW_CHUNK;
+            }
+        }
+        runs
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct RawChunks<'a> {
+    pub table: RawTable,
+    pub data: &'a [u8],
+}
+
+impl RawChunks<'_> {
+    pub const NONE: RawChunks<'static> = RawChunks {
+        table: RawTable::EMPTY,
+        data: &[],
+    };
+}
+
+pub fn decode_runs<const NEAR: bool, const WIDE: bool, const LIT: u8, const LINE: bool>(
+    body: &[u8],
+    base: &impl Base,
+    own: &mut Vec<u8>,
+    scope: &Scope,
+    window: usize,
+    raw: &RawChunks<'_>,
+) -> Result<(), &'static str> {
     let seg = scope.seg_start;
     let base_start = base.start();
     if base.end() != scope.wave_start || base_start > scope.wave_start {
@@ -328,24 +409,77 @@ pub fn decode_segment<const NEAR: bool, const WIDE: bool, const LIT: u8, const L
     let usable = |s: usize, len: usize, dist0: usize| {
         dist0 < window && s >= base_start && source_ok(scope, s, len)
     };
+    let mut raw_data = raw.data;
     while own.len() < size {
-        let pos = seg + own.len();
-        let ps = pos & PB_MASK;
-        // 行の中の位置は各 symbol の出力直後に進めてあるので、ここでは文脈を読むだけ。
-        let lc = if LINE { ctx.lc() } else { 0 };
-        if rc.bit(if LINE {
-            lm.is_match(lc, state, ps)
-        } else {
-            &mut m.is_match[state * POS_STATES + ps]
-        }) == 0
-        {
-            // segment 先頭の直前 byte は他 segment のものなので 0 とみなす。
-            let prev = if pos > seg { own[pos - seg - 1] } else { 0 };
-            let lb = lit_base(prev);
-            // 一致byte文脈は、その byte を読める場合だけ使う（符号化側と同じ規則）。
-            let use_match = state >= 7 && rep0 < pos && usable(pos - rep0 - 1, 1, rep0);
-            if LIT == LIT_FINE {
-                // method 3：16bit 確率（移動量 6）。節の選び方は LZMA の literal と同じ。
+        let coded_before = own.len();
+        while raw.table.contains(own.len() / RAW_CHUNK) {
+            let (chunk, rest) = raw_data
+                .split_at_checked(RAW_CHUNK)
+                .ok_or("LLZ raw chunk data")?;
+            own.extend_from_slice(chunk);
+            raw_data = rest;
+        }
+        if own.len() != coded_before {
+            state = 0;
+            ctx = LineCtx::START;
+        }
+        if own.len() > size {
+            return Err("LLZ raw chunk beyond block size");
+        }
+        let end = raw.table.coded_end(own.len(), size);
+        while own.len() < end {
+            let pos = seg + own.len();
+            let ps = pos & PB_MASK;
+            // 行の中の位置は各 symbol の出力直後に進めてあるので、ここでは文脈を読むだけ。
+            let lc = if LINE { ctx.lc() } else { 0 };
+            if rc.bit(if LINE {
+                lm.is_match(lc, state, ps)
+            } else {
+                &mut m.is_match[state * POS_STATES + ps]
+            }) == 0
+            {
+                // segment 先頭の直前 byte は他 segment のものなので 0 とみなす。
+                let prev = if pos > seg { own[pos - seg - 1] } else { 0 };
+                let lb = lit_base(prev);
+                // 一致byte文脈は、その byte を読める場合だけ使う（符号化側と同じ規則）。
+                let use_match = state >= 7 && rep0 < pos && usable(pos - rep0 - 1, 1, rep0);
+                if LIT == LIT_FINE {
+                    // method 3：16bit 確率（移動量 6）。節の選び方は LZMA の literal と同じ。
+                    let probs = &mut m.literal[lb..lb + LIT_SIZE];
+                    let mut sym = 1usize;
+                    if use_match {
+                        let mut match_byte = at(own, pos - rep0 - 1) as usize;
+                        while sym < 0x100 {
+                            let match_bit = (match_byte >> 7) & 1;
+                            match_byte <<= 1;
+                            let bit = rc.bit16(&mut probs[((1 + match_bit) << 8) + sym]) as usize;
+                            sym = (sym << 1) | bit;
+                            if match_bit != bit {
+                                break;
+                            }
+                        }
+                    }
+                    while sym < 0x100 {
+                        sym = (sym << 1) | rc.bit16(&mut probs[sym]) as usize;
+                    }
+                    own.push(sym as u8);
+                    if LINE {
+                        ctx.push1(sym as u8);
+                    }
+                    state = lit_next(state);
+                    continue;
+                }
+                if LIT == LIT_MIX {
+                    // revision 15 の method 2：LZMA の確率と直前 byte の文脈を混合する（`LitMix` が符号化側と同じ手順で読む）。
+                    let probs: &mut [u16; LIT_SIZE] = (&mut m.literal[lb..lb + LIT_SIZE])
+                        .try_into()
+                        .map_err(|_| "LLZ literal table")?;
+                    let mb = use_match.then(|| at(own, pos - rep0 - 1));
+                    let lx = m.lit_mix.as_mut().ok_or("LLZ literal mix model")?;
+                    own.push(lx.decode(probs, &mut rc, prev, mb));
+                    state = lit_next(state);
+                    continue;
+                }
                 let probs = &mut m.literal[lb..lb + LIT_SIZE];
                 let mut sym = 1usize;
                 if use_match {
@@ -353,7 +487,7 @@ pub fn decode_segment<const NEAR: bool, const WIDE: bool, const LIT: u8, const L
                     while sym < 0x100 {
                         let match_bit = (match_byte >> 7) & 1;
                         match_byte <<= 1;
-                        let bit = rc.bit16(&mut probs[((1 + match_bit) << 8) + sym]) as usize;
+                        let bit = rc.bit(&mut probs[((1 + match_bit) << 8) + sym]) as usize;
                         sym = (sym << 1) | bit;
                         if match_bit != bit {
                             break;
@@ -361,221 +495,187 @@ pub fn decode_segment<const NEAR: bool, const WIDE: bool, const LIT: u8, const L
                     }
                 }
                 while sym < 0x100 {
-                    sym = (sym << 1) | rc.bit16(&mut probs[sym]) as usize;
+                    sym = (sym << 1) | rc.bit(&mut probs[sym]) as usize;
                 }
                 own.push(sym as u8);
-                if LINE {
-                    ctx.push1(sym as u8);
-                }
                 state = lit_next(state);
                 continue;
             }
-            if LIT == LIT_MIX {
-                // revision 15 の method 2：LZMA の確率と直前 byte の文脈を混合する（`LitMix` が符号化側と同じ手順で読む）。
-                let probs: &mut [u16; LIT_SIZE] = (&mut m.literal[lb..lb + LIT_SIZE])
-                    .try_into()
-                    .map_err(|_| "LLZ literal table")?;
-                let mb = use_match.then(|| at(own, pos - rep0 - 1));
-                let lx = m.lit_mix.as_mut().ok_or("LLZ literal mix model")?;
-                own.push(lx.decode(probs, &mut rc, prev, mb));
-                state = lit_next(state);
-                continue;
-            }
-            let probs = &mut m.literal[lb..lb + LIT_SIZE];
-            let mut sym = 1usize;
-            if use_match {
-                let mut match_byte = at(own, pos - rep0 - 1) as usize;
-                while sym < 0x100 {
-                    let match_bit = (match_byte >> 7) & 1;
-                    match_byte <<= 1;
-                    let bit = rc.bit(&mut probs[((1 + match_bit) << 8) + sym]) as usize;
-                    sym = (sym << 1) | bit;
-                    if match_bit != bit {
-                        break;
-                    }
-                }
-            }
-            while sym < 0x100 {
-                sym = (sym << 1) | rc.bit(&mut probs[sym]) as usize;
-            }
-            own.push(sym as u8);
-            state = lit_next(state);
-            continue;
-        }
-        let len;
-        if rc.bit(if LINE {
-            lm.is_rep(lc, state)
-        } else {
-            &mut m.is_rep[state]
-        }) != 0
-        {
-            if pos == 0 {
-                return Err("LLZ rep at file start");
-            }
+            let len;
             if rc.bit(if LINE {
-                lm.g0(lc, state)
+                lm.is_rep(lc, state)
             } else {
-                &mut m.g0[state]
-            }) == 0
+                &mut m.is_rep[state]
+            }) != 0
             {
-                if rc.bit(if LINE {
-                    lm.rep0_long(lc, state, ps)
-                } else {
-                    &mut m.rep0_long[state * POS_STATES + ps]
-                }) == 0
-                {
-                    if rep0 >= pos || !usable(pos - rep0 - 1, 1, rep0) {
-                        return Err("LLZ short rep source outside the segment scope");
-                    }
-                    state = short_next(state);
-                    let b = at(own, pos - rep0 - 1);
-                    own.push(b);
-                    if LINE {
-                        ctx.push1(b);
-                    }
-                    continue;
+                if pos == 0 {
+                    return Err("LLZ rep at file start");
                 }
-            } else {
-                let dist;
                 if rc.bit(if LINE {
-                    lm.g1(lc, state)
+                    lm.g0(lc, state)
                 } else {
-                    &mut m.g1[state]
+                    &mut m.g0[state]
                 }) == 0
                 {
-                    dist = rep1;
-                } else {
                     if rc.bit(if LINE {
-                        lm.g2(lc, state)
+                        lm.rep0_long(lc, state, ps)
                     } else {
-                        &mut m.g2[state]
+                        &mut m.rep0_long[state * POS_STATES + ps]
                     }) == 0
                     {
-                        dist = rep2;
-                    } else {
-                        dist = rep3;
-                        rep3 = rep2;
+                        if rep0 >= pos || !usable(pos - rep0 - 1, 1, rep0) {
+                            return Err("LLZ short rep source outside the segment scope");
+                        }
+                        state = short_next(state);
+                        let b = at(own, pos - rep0 - 1);
+                        own.push(b);
+                        if LINE {
+                            ctx.push1(b);
+                        }
+                        continue;
                     }
-                    rep2 = rep1;
-                }
-                rep1 = rep0;
-                rep0 = dist;
-            }
-            len = if LINE {
-                lm.rep_len[lc].decode(&mut rc, ps)
-            } else {
-                m.rep_len.decode(&mut rc, ps)
-            } as usize;
-            state = rep_next(state);
-        } else {
-            // 近傍 flag の文脈は更新前の state、近傍が基準にする rep も更新前の値なので先に退避する。
-            let old = [rep0, rep1, rep2, rep3];
-            let use_near = NEAR
-                && rc.bit(if LINE {
-                    lm.near_flag(lc, state)
                 } else {
-                    &mut m.near_flag[state]
-                }) != 0;
-            rep3 = rep2;
-            rep2 = rep1;
-            rep1 = rep0;
-            len = if LINE {
-                lm.len[lc].decode(&mut rc, ps)
-            } else {
-                m.len.decode(&mut rc, ps)
-            } as usize;
-            state = match_next(state);
-            if use_near {
-                let i = rc.tree(&mut m.near_sel[len.min(3)], 2) as usize;
-                // 同じ距離の rep が先にある番号は符号化側が選ばない（正規形）。
-                if old[..i].contains(&old[i]) {
-                    return Err("LLZ non-canonical near selector");
-                }
-                let neg = rc.bit(&mut m.near_sign[i]) != 0;
-                let gs = rc.tree(&mut m.near_gap[i], 5);
-                let g = if gs < 4 {
-                    gs
-                } else {
-                    let footer = (gs >> 1) - 1;
-                    ((2 | (gs & 1)) << footer) + rc.direct(footer)
-                } as usize;
-                let diff = g + 1;
-                let dist = if neg {
-                    old[i]
-                        .checked_sub(diff)
-                        .ok_or("LLZ near distance below zero")?
-                } else {
-                    old[i] + diff
-                };
-                // rep と等しい距離は rep 記号で書く（正規形）。
-                if old.contains(&dist) {
-                    return Err("LLZ near distance equals a rep");
-                }
-                rep0 = dist;
-            } else {
-                // len は長さ-2。revision 15 は 8 区分（`wide_row`）、それ以前は min(len, 3)。
-                let row = if slot_rows8 {
-                    wide_row(len)
-                } else {
-                    len.min(3)
-                };
-                let slot = rc.tree(
-                    if LINE {
-                        lm.slot(row, lc)
+                    let dist;
+                    if rc.bit(if LINE {
+                        lm.g1(lc, state)
                     } else {
-                        &mut m.pos_slot[row]
-                    },
-                    6,
-                ) as usize;
-                if slot < 4 {
-                    rep0 = slot;
-                } else {
-                    let direct = ((slot >> 1) - 1) as u32;
-                    let mut dist = (2 | (slot & 1)) << direct;
-                    if slot < END_POS_MODEL {
-                        let b = dist - slot;
-                        dist += rc.reverse(&mut m.pos_special[b..], direct) as usize;
+                        &mut m.g1[state]
+                    }) == 0
+                    {
+                        dist = rep1;
                     } else {
-                        dist += (rc.direct(direct - 4) as usize) << 4;
-                        dist += rc.reverse(&mut m.align, 4) as usize;
+                        if rc.bit(if LINE {
+                            lm.g2(lc, state)
+                        } else {
+                            &mut m.g2[state]
+                        }) == 0
+                        {
+                            dist = rep2;
+                        } else {
+                            dist = rep3;
+                            rep3 = rep2;
+                        }
+                        rep2 = rep1;
                     }
+                    rep1 = rep0;
                     rep0 = dist;
                 }
-            }
-            if rep0 == u32::MAX as usize {
-                if known {
-                    return Err("LLZ unexpected end marker");
-                }
-                break;
-            }
-        }
-        let len = len + 2;
-        if rep0 >= pos {
-            return Err("LLZ distance beyond output");
-        }
-        if known && own.len() + len > size {
-            return Err("LLZ match beyond block size");
-        }
-        let from = pos - rep0 - 1;
-        if !usable(from, len, rep0) {
-            return Err("LLZ match source outside the segment scope or window");
-        }
-        if from < seg {
-            // wave より前で完結する参照（usable で保証）は一括で写す。
-            base.copy_to(own, from, len);
-        } else {
-            let f = from - seg;
-            if rep0 + 1 >= len {
-                own.extend_from_within(f..f + len);
+                len = if LINE {
+                    lm.rep_len[lc].decode(&mut rc, ps)
+                } else {
+                    m.rep_len.decode(&mut rc, ps)
+                } as usize;
+                state = rep_next(state);
             } else {
-                for i in 0..len {
-                    let b = own[f + i];
-                    own.push(b);
+                // 近傍 flag の文脈は更新前の state、近傍が基準にする rep も更新前の値なので先に退避する。
+                let old = [rep0, rep1, rep2, rep3];
+                let use_near = NEAR
+                    && rc.bit(if LINE {
+                        lm.near_flag(lc, state)
+                    } else {
+                        &mut m.near_flag[state]
+                    }) != 0;
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = rep0;
+                len = if LINE {
+                    lm.len[lc].decode(&mut rc, ps)
+                } else {
+                    m.len.decode(&mut rc, ps)
+                } as usize;
+                state = match_next(state);
+                if use_near {
+                    let i = rc.tree(&mut m.near_sel[len.min(3)], 2) as usize;
+                    // 同じ距離の rep が先にある番号は符号化側が選ばない（正規形）。
+                    if old[..i].contains(&old[i]) {
+                        return Err("LLZ non-canonical near selector");
+                    }
+                    let neg = rc.bit(&mut m.near_sign[i]) != 0;
+                    let gs = rc.tree(&mut m.near_gap[i], 5);
+                    let g = if gs < 4 {
+                        gs
+                    } else {
+                        let footer = (gs >> 1) - 1;
+                        ((2 | (gs & 1)) << footer) + rc.direct(footer)
+                    } as usize;
+                    let diff = g + 1;
+                    let dist = if neg {
+                        old[i]
+                            .checked_sub(diff)
+                            .ok_or("LLZ near distance below zero")?
+                    } else {
+                        old[i] + diff
+                    };
+                    // rep と等しい距離は rep 記号で書く（正規形）。
+                    if old.contains(&dist) {
+                        return Err("LLZ near distance equals a rep");
+                    }
+                    rep0 = dist;
+                } else {
+                    // len は長さ-2。revision 15 は 8 区分（`wide_row`）、それ以前は min(len, 3)。
+                    let row = if slot_rows8 {
+                        wide_row(len)
+                    } else {
+                        len.min(3)
+                    };
+                    let slot = rc.tree(
+                        if LINE {
+                            lm.slot(row, lc)
+                        } else {
+                            &mut m.pos_slot[row]
+                        },
+                        6,
+                    ) as usize;
+                    if slot < 4 {
+                        rep0 = slot;
+                    } else {
+                        let direct = ((slot >> 1) - 1) as u32;
+                        let mut dist = (2 | (slot & 1)) << direct;
+                        if slot < END_POS_MODEL {
+                            let b = dist - slot;
+                            dist += rc.reverse(&mut m.pos_special[b..], direct) as usize;
+                        } else {
+                            dist += (rc.direct(direct - 4) as usize) << 4;
+                            dist += rc.reverse(&mut m.align, 4) as usize;
+                        }
+                        rep0 = dist;
+                    }
+                }
+                if rep0 == u32::MAX as usize {
+                    if known {
+                        return Err("LLZ unexpected end marker");
+                    }
+                    break;
                 }
             }
-        }
-        if LINE {
-            ctx.advance_tail(own, len);
+            let len = len + 2;
+            if rep0 >= pos {
+                return Err("LLZ distance beyond output");
+            }
+            if known && own.len() + len > end {
+                return Err("LLZ match beyond block size");
+            }
+            let from = pos - rep0 - 1;
+            if !usable(from, len, rep0) {
+                return Err("LLZ match source outside the segment scope or window");
+            }
+            if from < seg {
+                // wave より前で完結する参照（usable で保証）は一括で写す。
+                base.copy_to(own, from, len);
+            } else {
+                let f = from - seg;
+                if rep0 + 1 >= len {
+                    own.extend_from_within(f..f + len);
+                } else {
+                    for i in 0..len {
+                        let b = own[f + i];
+                        own.push(b);
+                    }
+                }
+            }
+            if LINE {
+                ctx.advance_tail(own, len);
+            }
         }
     }
     if known && rc.consumed() > body.len() {
@@ -671,6 +771,7 @@ pub struct Settings {
     pub wide: bool,
     /// 符号器の種類（`Coding`）。
     pub coding: Coding,
+    pub raw: bool,
 }
 
 /// encoder が 1 回の parse で作る body の種類。
@@ -697,6 +798,7 @@ pub struct SegOut {
     pub fine: Option<Vec<u8>>,
     pub line: Option<Vec<u8>>,
     pub literals: usize,
+    pub raw: RawTable,
 }
 
 /// k 番目の segment の範囲と参照規則（segment 長・wave 幅は形式の値）。
@@ -705,6 +807,21 @@ pub fn segment_scope(n: usize, segment: usize, wave: usize, k: usize) -> Scope {
         end: ((k + 1) * segment).min(n),
         seg_start: k * segment,
         wave_start: k / wave * wave * segment,
+    }
+}
+
+#[inline(always)]
+fn clip_matches(found: &mut Vec<Match>, room: usize) {
+    if found.last().is_none_or(|m| m.len as usize <= room) {
+        return;
+    }
+    if room < 2 {
+        found.clear();
+        return;
+    }
+    if let Some(i) = found.iter().position(|m| m.len as usize >= room) {
+        found[i].len = room as u32;
+        found.truncate(i + 1);
     }
 }
 
@@ -755,6 +872,7 @@ pub struct Encoder<'a, F: Finder, R: Coder = RangeEnc> {
     tail_memo: Vec<(usize, u32, u32)>,
     /// method 4 の符号器（`Coding::Quad` だけ）。emit が同じ記号を渡す。parse の価格には使わない。
     line: Option<LineEnc>,
+    raw: bool,
 }
 
 /// dist_costs の flag を除いた部分の覚え（dist と更新前の rep 距離が同じなら同じ値）。
@@ -836,6 +954,7 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
             tail_memo: vec![(usize::MAX, 0, 0); 1 << TAIL_MEMO_BITS],
             line: (s.coding == Coding::Quad)
                 .then(|| LineEnc::new(s.segment.min(data.len()) / 3 + 64)),
+            raw: s.raw,
         };
         e.refresh();
         e
@@ -1150,8 +1269,48 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
     }
 
     /// 1 segment を初期状態の model から符号化し、range 符号の body を返す。
-    /// 一致探索器は segment の先頭から順に呼ぶ（逐次の BT4 ではそれ以前の位置が索引済みであること）。
     pub fn encode_segment(&mut self, scope: Scope) -> SegOut {
+        let whole = [(scope.seg_start, scope.end)];
+        if !self.raw {
+            return self.encode_runs(scope, &whole, None);
+        }
+        let size = scope.end - scope.seg_start;
+        let mut coded = vec![[0usize; 4]; size.div_ceil(RAW_CHUNK)];
+        let out = self.encode_runs(scope, &whole, Some(&mut coded));
+        let mut table = RawTable::EMPTY;
+        for (i, by_method) in coded.iter().take(size / RAW_CHUNK).enumerate() {
+            if by_method
+                .iter()
+                .all(|&n| n * 100 >= RAW_PERCENT * RAW_CHUNK)
+            {
+                table.insert(i);
+            }
+        }
+        if table.is_empty() {
+            return out;
+        }
+        drop(out);
+        let mut out = self.encode_runs(scope, &table.coded_runs(&scope), None);
+        out.raw = table;
+        out
+    }
+
+    fn written(&self) -> [usize; 4] {
+        let [plain, mix, fine] = self.rc.written();
+        [
+            plain,
+            mix,
+            fine,
+            self.line.as_ref().map_or(plain, LineEnc::written),
+        ]
+    }
+
+    fn encode_runs(
+        &mut self,
+        scope: Scope,
+        runs: &[(usize, usize)],
+        mut coded: Option<&mut [[usize; 4]]>,
+    ) -> SegOut {
         self.scope = scope;
         self.m = Model::new(R::MIX, false);
         self.literals = 0;
@@ -1164,18 +1323,41 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
             l.reset();
         }
         self.refresh();
-        let mut pos = scope.seg_start;
-        while pos < scope.end {
-            if self.since_refresh >= REFRESH {
-                self.refresh();
+        let mut last = self.written();
+        for &(from, to) in runs {
+            self.scope.end = to;
+            if from > scope.seg_start {
+                self.state = 0;
+                self.cached = None;
+                self.tail_memo.fill((usize::MAX, 0, 0));
+                if let Some(l) = &mut self.line {
+                    l.restart_line();
+                }
             }
-            self.optimum(pos);
-            let path = std::mem::take(&mut self.path);
-            for &(len, back) in &path {
-                self.emit(pos, len as usize, back);
-                pos += len as usize;
+            let mut pos = from;
+            while pos < to {
+                if self.since_refresh >= REFRESH {
+                    self.refresh();
+                }
+                self.optimum(pos);
+                let path = std::mem::take(&mut self.path);
+                for &(len, back) in &path {
+                    self.emit(pos, len as usize, back);
+                    if let Some(by_chunk) = &mut coded {
+                        let index = (pos - scope.seg_start) / RAW_CHUNK;
+                        let next = pos + len as usize;
+                        if (next - scope.seg_start) / RAW_CHUNK != index || next == to {
+                            let now = self.written();
+                            for m in 0..4 {
+                                by_chunk[index][m] = now[m] - last[m];
+                            }
+                            last = now;
+                        }
+                    }
+                    pos += len as usize;
+                }
+                self.path = path;
             }
-            self.path = path;
         }
         let rc = std::mem::replace(&mut self.rc, R::new((scope.end - scope.seg_start) / 3 + 64));
         let bodies = rc.finish();
@@ -1185,6 +1367,7 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
             fine: bodies.fine,
             line: self.line.as_mut().map(LineEnc::finish),
             literals: self.literals,
+            raw: RawTable::EMPTY,
         }
     }
 
@@ -1311,6 +1494,7 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
         let n = self.scope.end;
         if self.cached != Some(pos) {
             self.mf.find(data, pos, &self.scope, &mut self.first);
+            clip_matches(&mut self.first, n - pos);
         } else {
             std::mem::swap(&mut self.first, &mut self.cur_matches);
         }
@@ -1473,6 +1657,7 @@ impl<'a, F: Finder, R: Coder> Encoder<'a, F, R> {
 
             let p = pos + cur;
             self.mf.find(data, p, &self.scope, &mut self.cur_matches);
+            clip_matches(&mut self.cur_matches, n - p);
             let new_len = self.cur_matches.last().map_or(0, |m| m.len as usize);
             if new_len >= self.nice {
                 // 長い一致が見つかった位置で区切り、その一致候補は次回へ持ち越す。

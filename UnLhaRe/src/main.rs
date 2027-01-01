@@ -144,6 +144,10 @@ enum LhcStrategy {
     /// file 自体の buffer を含めて 2GiB 以内）を使う。
     #[value(name = "long-range-line-trial")]
     LongRangeLineTrial,
+    /// revision 19: revision 18 の符号に、縮まない 16KiB の塊を無圧縮で格納する表を加える。作成に最大約 1.9GiB の
+    /// codec memory を使う。
+    #[value(name = "long-range-raw-trial")]
+    LongRangeRawTrial,
 }
 
 fn run(cli: Cli) -> unlhare::Result<()> {
@@ -206,6 +210,9 @@ fn run(cli: Cli) -> unlhare::Result<()> {
                         LhcStrategy::LongRangeLineTrial => {
                             unlhare::lhc::BlockStrategy::LongRangeLineTrial
                         }
+                        LhcStrategy::LongRangeRawTrial => {
+                            unlhare::lhc::BlockStrategy::LongRangeRawTrial
+                        }
                         LhcStrategy::PortfolioPpmTrial => {
                             unlhare::lhc::BlockStrategy::PortfolioPpmTrial
                         }
@@ -228,9 +235,10 @@ fn run(cli: Cli) -> unlhare::Result<()> {
                         LhcStrategy::LongRangeFarTrial => (unlhare::lhc::CODEC_MEMORY_BYTES
                             * workers)
                             .max(unlhare::lhc::LONG_RANGE_FAR_CREATE_MEMORY_BYTES),
-                        LhcStrategy::LongRangeLineTrial => (unlhare::lhc::CODEC_MEMORY_BYTES
-                            * workers)
-                            .max(unlhare::lhc::LONG_RANGE_LINE_CREATE_MEMORY_BYTES),
+                        LhcStrategy::LongRangeLineTrial | LhcStrategy::LongRangeRawTrial => {
+                            (unlhare::lhc::CODEC_MEMORY_BYTES * workers)
+                                .max(unlhare::lhc::LONG_RANGE_LINE_CREATE_MEMORY_BYTES)
+                        }
                         _ => unlhare::lhc::CODEC_MEMORY_BYTES * workers,
                     },
                     threads,

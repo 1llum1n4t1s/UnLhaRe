@@ -39,7 +39,7 @@ pub struct Match {
 
 /// encoder が使う一致探索の口。逐次の BT4 と、並列に求めておいた一致の読み出しを差し替える。
 pub trait Finder {
-    /// pos の一致候補（長さ昇順、規則で切り詰め済み）を out へ入れる。pos は昇順に呼ばれる。
+    /// pos の一致候補（長さ昇順、規則で切り詰め済み）を out へ入れる。
     fn find(&mut self, data: &[u8], pos: usize, scope: &Scope, out: &mut Vec<Match>);
     /// pos の一致は使わないが、索引は進める。
     fn skip(&mut self, data: &[u8], pos: usize);

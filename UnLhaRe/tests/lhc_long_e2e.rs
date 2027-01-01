@@ -961,9 +961,8 @@ fn revision15_mix_entries_round_trip_and_reject_malformed_frames() {
     assert_rejected(&root, "rev15 read as 13", &with_revision(&v15, 13), None);
     assert_rejected(&root, "rev15 read as 12", &with_revision(&v15, 12), None);
     assert_rejected(&root, "rev15 read as 11", &with_revision(&v15, 11), None);
-    // 未知の revision 19 は manifest の読み取りで拒否する。
-    let future = root.join("revision-19.lhc");
-    fs::write(&future, with_revision(&v15, 19)).unwrap();
+    let future = root.join("revision-20.lhc");
+    fs::write(&future, with_revision(&v15, 20)).unwrap();
     assert!(lhc::list_archive(&future, &limits).is_err());
     // frame revision だけを書き換える（wire CRC は付け直す）。4 を 2・3・5 にした frame は拒否する。
     for to in [2u16, 3, 5] {
@@ -1290,9 +1289,8 @@ fn revision16_fine_entries_round_trip_and_reject_cross_revision() {
     assert_rejected(&root, "rev16 read as 14", &with_revision(&v16, 14), None);
     assert_rejected(&root, "rev16 read as 12", &with_revision(&v16, 12), None);
     assert_rejected(&root, "rev16 read as 11", &with_revision(&v16, 11), None);
-    // 未知の revision 19 は manifest の読み取りで拒否する。
-    let future = root.join("revision-19.lhc");
-    fs::write(&future, with_revision(&v16, 19)).unwrap();
+    let future = root.join("revision-20.lhc");
+    fs::write(&future, with_revision(&v16, 20)).unwrap();
     assert!(lhc::list_archive(&future, &limits).is_err());
     // revision 16 の書庫の header を 17 に書き換えても拒否する（frame revision 5 は revision 17 の frame ではない）。
     assert_rejected(&root, "rev16 read as 17", &with_revision(&v16, 17), None);
@@ -1558,9 +1556,8 @@ fn revision17_far_entries_round_trip_and_reject_cross_revision() {
     assert_rejected(&root, "rev17 read as 11", &with_revision(&v17, 11), None);
     // revision 17 の書庫の header を 18 に書き換えても拒否する（frame revision 6 は revision 18 の frame ではない）。
     assert_rejected(&root, "rev17 read as 18", &with_revision(&v17, 18), None);
-    // 未知の revision 19 は manifest の読み取りで拒否する。
-    let future = root.join("revision-19.lhc");
-    fs::write(&future, with_revision(&v17, 19)).unwrap();
+    let future = root.join("revision-20.lhc");
+    fs::write(&future, with_revision(&v17, 20)).unwrap();
     assert!(lhc::list_archive(&future, &limits).is_err());
     // frame revision だけを書き換える（wire CRC は付け直す）。6 を 2・3・4・5・7 にした frame は拒否する。
     for to in [2u16, 3, 4, 5, 7] {
@@ -1841,7 +1838,6 @@ fn revision18_line_entries_round_trip_and_reject_cross_revision() {
         }
     }
 
-    // revision 17 とは相互に取り違えず、未知の revision 19 は manifest の読み取りで拒否する。
     for to in [17u8, 16, 15, 12, 11] {
         assert_rejected_entry(
             &root,
@@ -1851,8 +1847,8 @@ fn revision18_line_entries_round_trip_and_reject_cross_revision() {
             "lines.log",
         );
     }
-    let future = root.join("revision-19.lhc");
-    fs::write(&future, with_revision(&v18, 19)).unwrap();
+    let future = root.join("revision-20.lhc");
+    fs::write(&future, with_revision(&v18, 20)).unwrap();
     assert!(lhc::list_archive(&future, &limits).is_err());
     // frame revision だけを書き換える（wire CRC は付け直す）。7 を 2〜6・8 にした frame は拒否する。
     let target = p18[4][1];
@@ -2002,4 +1998,149 @@ fn revision18_line_references_beyond_sixty_four_mib_round_trip() {
     }
     assert!(sizes[0] <= sizes[1], "line {} far {}", sizes[0], sizes[1]);
     assert!(sizes[1] < sizes[2], "far {} fine {}", sizes[1], sizes[2]);
+}
+
+fn noise(len: usize, mut seed: u64) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 24) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn revision19_memory_constant_matches_revision18() {
+    const {
+        assert!(
+            lhc::LONG_RANGE_RAW_CREATE_MEMORY_BYTES == lhc::LONG_RANGE_LINE_CREATE_MEMORY_BYTES
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+fn revision19_raw_chunks_round_trip_and_reject_corruption() {
+    let root = root("raw-chunks");
+    let lines = log_lines((8 << 20) + 777, 0x2468_ace1);
+    let mut mixed = log_lines((9 << 20) + 4321, 0x1357_2468);
+    mixed[1_000_003..2_500_000].copy_from_slice(&noise(1_499_997, 0x1234_5678_9abc_def1));
+    let incompressible = noise(8 << 20, 77);
+    let small = text(300_000, 0x1234_5678);
+    let files = [
+        ("lines.log", &lines, 4 * MIB),
+        ("mixed.bin", &mixed, 4 * MIB),
+        ("noise.bin", &incompressible, 4 * MIB),
+        ("small.txt", &small, MIB),
+    ];
+    for (name, data, _) in files {
+        fs::write(root.join(name), data).unwrap();
+    }
+    let make = |name: &str, threads: usize, memory: u64, strategy: BlockStrategy| {
+        let archive = root.join(name);
+        let sources = files.map(|(name, _, _)| SourceEntry {
+            path: root.join(name),
+            name: name.into(),
+        });
+        lhc::create_archive(
+            &archive,
+            &sources,
+            &CreateOptions {
+                block_strategy: strategy,
+                max_codec_memory_bytes: memory,
+                threads,
+                skip_fsync: true,
+                ..Default::default()
+            },
+        )
+        .map(|()| archive)
+    };
+    let raw = BlockStrategy::LongRangeRawTrial;
+    let memory = lhc::LONG_RANGE_RAW_CREATE_MEMORY_BYTES;
+    let refused = make("refused.lhc", 1, memory - 1, raw);
+    assert!(matches!(refused, Err(Error::Limit(_))), "{refused:?}");
+    assert!(!root.join("refused.lhc").exists());
+
+    let one = make("raw-1.lhc", 1, memory, raw).unwrap();
+    let v19 = fs::read(&one).unwrap();
+    for threads in [0usize, 4] {
+        let other = make(&format!("raw-{threads}.lhc"), threads, memory, raw).unwrap();
+        assert!(fs::read(other).unwrap() == v19, "{threads} threads");
+    }
+    assert_eq!(v19[8], 19);
+    let line = make("line.lhc", 4, memory, BlockStrategy::LongRangeLineTrial).unwrap();
+    let v18 = fs::read(line).unwrap();
+
+    let positions = |archive: &[u8]| {
+        let mut at = 32 + u32_at(archive, 20);
+        files.map(|(_, data, unit)| {
+            let frames = frames_at(archive, at, data.len(), unit);
+            let last = *frames.last().unwrap();
+            at = last + 4 + u32_at(archive, last) + 4;
+            frames
+        })
+    };
+    let (p19, p18) = (positions(&v19), positions(&v18));
+    let flag = |at: usize| v19[at + 4 + 11];
+    let method = |at: usize| v19[at + 4 + 10];
+    for (&a, &b) in p19[0].iter().zip(&p18[0]) {
+        let length = u32_at(&v19, a);
+        assert_eq!(length, u32_at(&v18, b));
+        assert_eq!(frame_rev(&v19, a), 8);
+        let (x, y) = (&v19[a + 4..a + 4 + length], &v18[b + 4..b + 4 + length]);
+        assert_eq!(x[10..24], y[10..24]);
+        assert!(x[32..] == y[32..]);
+    }
+    assert!(p19[1].iter().any(|&at| flag(at) == 1));
+    assert!(p19[2].iter().all(|&at| method(at) == 0 && flag(at) == 0));
+    assert_ne!(&v19[p19[3][0] + 4..p19[3][0] + 12], LLZ_MAGIC);
+
+    let limits = Limits::default();
+    for threads in [0, 1, 4] {
+        let options = ExtractOptions {
+            threads,
+            skip_fsync: true,
+            ..Default::default()
+        };
+        lhc::verify_archive_with_options(&one, &limits, &options).unwrap();
+        let output = root.join(format!("out-19-{threads}"));
+        lhc::extract_archive_with_options(&one, &output, &limits, &options).unwrap();
+        for (name, data, _) in files {
+            assert!(&fs::read(output.join(name)).unwrap() == data, "{name}");
+        }
+    }
+
+    for to in [18u8, 17, 14, 12, 11] {
+        let label = format!("rev19 read as {to}");
+        assert_rejected(&root, &label, &with_revision(&v19, to), None);
+    }
+    assert_rejected(&root, "rev18 read as 19", &with_revision(&v18, 19), None);
+
+    let target = *p19[1].iter().find(|&&at| flag(at) == 1).unwrap();
+    let edited = |edit: &dyn Fn(&mut [u8])| {
+        let mut bytes = v19.clone();
+        let length = u32_at(&bytes, target);
+        edit(&mut bytes[target + 4..target + 4 + length]);
+        seal(&mut bytes[target + 4..target + 4 + length]);
+        bytes
+    };
+    for (label, bytes) in [
+        ("flag 2", edited(&|f| f[11] = 2)),
+        ("flag on a stored frame", edited(&|f| f[10] = 0)),
+        ("empty table", edited(&|f| f[32..64].fill(0))),
+        ("full table", edited(&|f| f[32..64].fill(255))),
+    ] {
+        assert_rejected_entry(&root, label, &bytes, Some("LLZ1BLK"), "mixed.bin");
+    }
+    for (label, bytes) in [
+        ("flag cleared", edited(&|f| f[11] = 0)),
+        ("raw data", edited(&|f| f[64 + 100] ^= 1)),
+        ("body", edited(&|f| *f.last_mut().unwrap() ^= 0x24)),
+    ] {
+        assert_rejected_entry(&root, label, &bytes, None, "mixed.bin");
+    }
+    let truncated = &v19[..target + 4 + 32 + 1000];
+    assert_rejected_entry(&root, "truncated", truncated, None, "mixed.bin");
 }

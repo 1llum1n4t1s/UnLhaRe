@@ -187,6 +187,10 @@ impl RangeEnc {
         }
     }
 
+    pub fn written(&self) -> usize {
+        self.out.len() + self.cache_size as usize
+    }
+
     pub fn finish(mut self) -> Vec<u8> {
         for _ in 0..5 {
             self.shift_low();
@@ -338,6 +342,7 @@ pub trait Coder {
     );
     /// 符号器が書いた body。
     fn finish(self) -> Bodies;
+    fn written(&self) -> [usize; 3];
 
     #[inline(always)]
     fn tree(&mut self, probs: &mut [u16], bits: u32, symbol: u32) {
@@ -419,6 +424,10 @@ impl Coder for RangeEnc {
             fine: None,
         }
     }
+
+    fn written(&self) -> [usize; 3] {
+        [RangeEnc::written(self); 3]
+    }
 }
 
 /// 混合なし側の literal 符号：LZMA の確率で 8bit を書く。節は bit ごとに違うので、更新前の確率をまとめて読んでよい
@@ -497,6 +506,11 @@ impl Coder for DualEnc {
             mix: Some(self.mix.finish()),
             fine: None,
         }
+    }
+
+    fn written(&self) -> [usize; 3] {
+        let plain = self.plain.written();
+        [plain, self.mix.written(), plain]
     }
 }
 
@@ -586,6 +600,14 @@ impl Coder for TriEnc {
             mix: Some(self.mix.finish()),
             fine: Some(self.fine.finish()),
         }
+    }
+
+    fn written(&self) -> [usize; 3] {
+        [
+            self.plain.written(),
+            self.mix.written(),
+            self.fine.written(),
+        ]
     }
 }
 

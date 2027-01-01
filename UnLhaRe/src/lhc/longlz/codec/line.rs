@@ -392,6 +392,14 @@ impl LineEnc {
         self.ctx = LineCtx::START;
     }
 
+    pub fn restart_line(&mut self) {
+        self.ctx = LineCtx::START;
+    }
+
+    pub fn written(&self) -> usize {
+        self.rc.written()
+    }
+
     /// segment を閉じて body を返す。
     pub fn finish(&mut self) -> Vec<u8> {
         std::mem::replace(&mut self.rc, RangeEnc::new(0)).finish()

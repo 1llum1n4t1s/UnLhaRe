@@ -1,19 +1,17 @@
-//! 長距離LZ（LLZ1BLK、archive revision 12〜18）。大きな file の segment（revision 12・13 は 1MiB、
-//! 14〜18 は 4MiB）を、同じ file の過去 64MiB（revision 17・18 は 128MiB）までを参照できる LZMA 系の記号で符号化する。
+//! 長距離LZ（LLZ1BLK）。大きな file の segment を、同じ file の過去（窓の範囲）を参照できる LZMA 系の記号で符号化する。
 //!
 //! 形式の定数（`LHC_FORMAT.md` に記す。worker 数などから決めない）:
-//! - segment は revision 12・13 では既存の block（1MiB）と同じ、revision 14〜18 では 4MiB。wave は 2 segment。
-//!   segment 長・近傍符号の有無は archive revision ごとの `Layout`（`layout_for`）で決まる。
+//! - wave は 2 segment。segment 長・近傍符号の有無は archive revision ごとの `Layout`（`layout_for`）で決まる。
 //! - segment k（file 内の番号）は、自分の segment と、wave の開始（k を 2 で切り捨てた segment の先頭）
 //!   より前の同じ file のデータだけを参照できる。同じ wave の他 segment は参照しない。
 //!   これにより、同じ wave の 2 segment は並列に復号できる。
-//! - 参照距離は窓（`Layout::window`。revision 12〜16 は 64MiB、revision 17・18 は 128MiB）未満。参照は file を越えない（block の復号には同じ file の履歴だけを使う）。
+//! - 参照距離は窓（`Layout::window`）未満。参照は file を越えない（block の復号には同じ file の履歴だけを使う）。
 //! - LLZ1BLK は 8MiB 以上の entry にだけ現れてよい。読み手はその entry についてだけ履歴を保持する。
 //! - segment ごとに model・状態・rep 履歴・range 符号器を初期化する。符号化で縮まない segment は
 //!   無圧縮（method 0）で格納する。
 //!
 //! frame（32B の header ＋ payload）:
-//!   0..8 magic、8..10 frame revision（archive revision 12 は 1、13 は 2、14 は 3、15 は 4、16 は 5、17 は 6、18 は 7。1 対 1）、10 method（0 無圧縮／1〜4 LZ。許す method は frame revision で決まる）、11 予約0、
+//!   0..8 magic、8..10 frame revision（archive revision と 1 対 1）、10 method（0 無圧縮／1〜4 LZ。許す method は frame revision で決まる）、
 //!   12..16 生データ長、16..20 payload 長、20..24 生データの CRC32、
 //!   24..28 wire CRC（header の 0..24 と 28..32、payload を通した CRC32）、28..32 予約0。
 //!
@@ -97,7 +95,7 @@ pub const FAR_FULL_WINDOW_MAX_ENTRY: u64 = 256 << 20;
 const FAR_TOTAL_BUDGET: u64 = 2032 << 20;
 /// 一致置き場の下限（`pool_budget_for`）。
 const FAR_POOL_MIN: u64 = 384 << 20;
-/// 木・置き場を除く作成メモリの固定の見積もり（revision 17・18）。
+/// 木・置き場を除く作成メモリの固定の見積もり。
 const FAR_FIXED: u64 = 360 << 20;
 /// 一致探索の深さと、先読みを打ち切る一致長（7-Zip の mx9・fb273 に当たる）。
 const CUT: u32 = 152;
@@ -124,6 +122,7 @@ pub const FRAME_REV_6: u16 = 6;
 /// 文脈（`codec::LineCtx`）ごとに持つ method 4 を加える。frame の配置・segment・窓は frame revision 6 と同じで、
 /// header の値と method 4 の body の bit 列だけが違う。method 1〜3 の body は frame revision 6 と同じ bit 列。
 pub const FRAME_REV_7: u16 = 7;
+pub const FRAME_REV_8: u16 = 8;
 
 /// LLZ1BLK frame の method byte（offset 10）。
 pub const METHOD_STORED: u8 = 0;
@@ -133,7 +132,7 @@ pub const METHOD_LZ: u8 = 1;
 pub const METHOD_LZ_MIX: u8 = 2;
 /// LZ（literal は混合なしの 16bit 確率、移動量 6）。frame revision 5 以降が許す。
 pub const METHOD_LZ_FINE: u8 = 3;
-/// LZ（literal は method 3 と同じ。制御記号の確率が行の中の位置の文脈ごと）。frame revision 7 だけが許す。
+/// LZ（literal は method 3 と同じ。制御記号の確率が行の中の位置の文脈ごと）。
 pub const METHOD_LZ_LINE: u8 = 4;
 
 /// archive revision ごとの LLZ1BLK の形式（frame revision・segment 長・近傍符号・混合）。
@@ -149,6 +148,7 @@ pub struct Layout {
     pub fine: bool,
     /// 行の中の位置の文脈つきの method 4（frame revision 7。fine も true）。
     pub line: bool,
+    pub raw: bool,
     /// 参照できる最大距離（この値未満、byte）。revision 12〜16 は 64MiB、revision 17 は 128MiB。
     pub window: usize,
 }
@@ -165,6 +165,7 @@ pub const LAYOUT_12: Layout = Layout {
     mix: false,
     fine: false,
     line: false,
+    raw: false,
     window: WINDOW_64,
 };
 pub const LAYOUT_13: Layout = Layout {
@@ -174,6 +175,7 @@ pub const LAYOUT_13: Layout = Layout {
     mix: false,
     fine: false,
     line: false,
+    raw: false,
     window: WINDOW_64,
 };
 pub const LAYOUT_14: Layout = Layout {
@@ -183,6 +185,7 @@ pub const LAYOUT_14: Layout = Layout {
     mix: false,
     fine: false,
     line: false,
+    raw: false,
     window: WINDOW_64,
 };
 pub const LAYOUT_15: Layout = Layout {
@@ -192,6 +195,7 @@ pub const LAYOUT_15: Layout = Layout {
     mix: true,
     fine: false,
     line: false,
+    raw: false,
     window: WINDOW_64,
 };
 pub const LAYOUT_16: Layout = Layout {
@@ -201,6 +205,7 @@ pub const LAYOUT_16: Layout = Layout {
     mix: true,
     fine: true,
     line: false,
+    raw: false,
     window: WINDOW_64,
 };
 /// revision 17：revision 16 と同じ符号で、frame revision 6、窓 128MiB。
@@ -211,6 +216,7 @@ pub const LAYOUT_17: Layout = Layout {
     mix: true,
     fine: true,
     line: false,
+    raw: false,
     window: WINDOW_128,
 };
 /// revision 18：revision 17 に行の中の位置の文脈つきの method 4 を加える。frame revision 7、窓 128MiB。
@@ -221,7 +227,13 @@ pub const LAYOUT_18: Layout = Layout {
     mix: true,
     fine: true,
     line: true,
+    raw: false,
     window: WINDOW_128,
+};
+pub const LAYOUT_19: Layout = Layout {
+    frame_rev: FRAME_REV_8,
+    raw: true,
+    ..LAYOUT_18
 };
 
 /// archive revision に対応する形式（LLZ1BLK を持てない revision は None）。
@@ -234,6 +246,7 @@ pub fn layout_for(archive_revision: u8) -> Option<Layout> {
         16 => Some(LAYOUT_16),
         17 => Some(LAYOUT_17),
         18 => Some(LAYOUT_18),
+        19 => Some(LAYOUT_19),
         _ => None,
     }
 }
@@ -258,9 +271,6 @@ pub fn validate_frame(frame: &[u8], expected: usize, layout: Layout) -> Result<(
     if frame.len() < HEADER || frame.get(..8) != Some(&MAGIC[..]) {
         return Err("LLZ1BLK header".into());
     }
-    // method 2（literal の混合あり）は frame revision 4 以降、method 3（16bit 確率）は frame revision 5 以降、method 4
-    // （行の中の位置の文脈）は frame revision 7 だけが許す。frame revision と method の上限は archive revision ごとに
-    // 1 対 1（revision 15 は method 3 以上、revision 16・17 は method 4 以上を拒否する）。
     let max_method = if layout.line {
         METHOD_LZ_LINE
     } else if layout.fine {
@@ -272,7 +282,7 @@ pub fn validate_frame(frame: &[u8], expected: usize, layout: Layout) -> Result<(
     };
     if u16::from_le_bytes([frame[8], frame[9]]) != layout.frame_rev
         || frame[10] > max_method
-        || frame[11] != 0
+        || frame[11] > u8::from(layout.raw)
         || frame[28..32] != [0; 4]
     {
         return Err("LLZ1BLK revision/method/reserved".into());
@@ -288,6 +298,7 @@ pub fn validate_frame(frame: &[u8], expected: usize, layout: Layout) -> Result<(
     {
         return Err("LLZ1BLK canonical method".into());
     }
+    raw_chunks(frame, raw)?;
     let mut wire = Digest::new(CrcAlgorithm::Crc32IsoHdlc);
     wire.update(&frame[..24]);
     wire.update(&frame[28..]);
@@ -295,6 +306,33 @@ pub fn validate_frame(frame: &[u8], expected: usize, layout: Layout) -> Result<(
         return Err("LLZ1BLK wire CRC".into());
     }
     Ok(())
+}
+
+fn raw_chunks(frame: &[u8], raw: usize) -> Result<(codec::RawChunks<'_>, &[u8]), String> {
+    let payload = &frame[HEADER..];
+    if frame[11] == 0 {
+        return Ok((codec::RawChunks::NONE, payload));
+    }
+    if frame[10] == METHOD_STORED {
+        return Err("LLZ1BLK raw chunks in a stored frame".into());
+    }
+    let (table, rest) = payload
+        .split_first_chunk()
+        .ok_or("LLZ1BLK raw chunk table")?;
+    let table = codec::RawTable(*table);
+    let whole = raw / codec::RAW_CHUNK;
+    let data_len = table.count() * codec::RAW_CHUNK;
+    if table.is_empty()
+        || data_len >= raw
+        || (whole..codec::RAW_TABLE_BYTES * 8).any(|index| table.contains(index))
+    {
+        return Err("LLZ1BLK raw chunk table".into());
+    }
+    let (data, body) = rest
+        .split_at_checked(data_len)
+        .filter(|(_, body)| body.len() >= 5)
+        .ok_or("LLZ1BLK raw chunk lengths")?;
+    Ok((codec::RawChunks { table, data }, body))
 }
 
 /// segment の wave 開始位置（file 内の byte 位置）。
@@ -381,22 +419,23 @@ fn decode_with(
         // （frame revision 4 以降の method 2）・16bit literal 確率（frame revision 5 以降の method 3）・行の中の位置の
         // 文脈（frame revision 7 の method 4）で単相化した復号器を選ぶ。method 1 の経路は混合の model を持たない。
         // validate_frame が、frame revision と archive revision の対応を確かめ、混合のない revision の method 2 と、
-        // revision 16 以降以外の method 3、revision 18 以外の method 4 を拒否済み。
+        // revision 16 以降以外の method 3 を拒否済み。
         use codec::{LIT_FINE, LIT_LZMA, LIT_MIX};
         let window = layout.window;
+        let (raw, body) = raw_chunks(frame, expected)?;
         if layout.mix {
             match frame[10] {
-                METHOD_LZ_LINE => codec::decode_segment::<true, true, LIT_FINE, true>(
-                    payload, base, &mut own, &scope, window,
+                METHOD_LZ_LINE => codec::decode_runs::<true, true, LIT_FINE, true>(
+                    body, base, &mut own, &scope, window, &raw,
                 )?,
-                METHOD_LZ_FINE => codec::decode_segment::<true, true, LIT_FINE, false>(
-                    payload, base, &mut own, &scope, window,
+                METHOD_LZ_FINE => codec::decode_runs::<true, true, LIT_FINE, false>(
+                    body, base, &mut own, &scope, window, &raw,
                 )?,
-                METHOD_LZ_MIX => codec::decode_segment::<true, true, LIT_MIX, false>(
-                    payload, base, &mut own, &scope, window,
+                METHOD_LZ_MIX => codec::decode_runs::<true, true, LIT_MIX, false>(
+                    body, base, &mut own, &scope, window, &raw,
                 )?,
-                _ => codec::decode_segment::<true, true, LIT_LZMA, false>(
-                    payload, base, &mut own, &scope, window,
+                _ => codec::decode_runs::<true, true, LIT_LZMA, false>(
+                    body, base, &mut own, &scope, window, &raw,
                 )?,
             }
         } else if layout.near {
@@ -420,11 +459,15 @@ fn decode_with(
 }
 
 fn frame(method: u8, raw: &[u8], payload: &[u8], frame_rev: u16) -> Vec<u8> {
+    frame_with_flag(method, 0, raw, payload, frame_rev)
+}
+
+fn frame_with_flag(method: u8, flag: u8, raw: &[u8], payload: &[u8], frame_rev: u16) -> Vec<u8> {
     let mut f = Vec::with_capacity(HEADER + payload.len());
     f.extend_from_slice(MAGIC);
     f.extend_from_slice(&frame_rev.to_le_bytes());
     f.push(method);
-    f.push(0);
+    f.push(flag);
     f.extend_from_slice(&(raw.len() as u32).to_le_bytes());
     f.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     f.extend_from_slice(&crc32(raw).to_le_bytes());
@@ -452,12 +495,12 @@ fn encode_window(layout: Layout, len: usize) -> usize {
     layout.window.min(len.max(1 << 16))
 }
 
-/// 窓 128MiB の形式（revision 17・18）か。作成の配分（木・置き場の絞り込み）が同じ規則に従う。
+/// 窓 128MiB の形式か。作成の配分（木・置き場の絞り込み）が同じ規則に従う。
 fn is_far(layout: Layout) -> bool {
     layout.window == WINDOW_128
 }
 
-/// 窓 128MiB の形式（revision 17・18）の一致置き場の上限（byte）。`min(640MiB, 2032MiB − 360MiB − len − 8 × (W + 1MiB))`
+/// 窓 128MiB の形式の一致置き場の上限（byte）。`min(640MiB, 2032MiB − 360MiB − len − 8 × (W + 1MiB))`
 /// （W は `encode_window`）を、下限 384MiB で止める。revision 18 の 4 本目の body（method 4）と行の文脈の model は
 /// 実測で revision 17 より約 6MiB しか増えず（最悪でも約 24MiB）、固定の 360MiB の余裕 64MiB に収まるので、
 /// 配分は revision 17 と同じにする（置き場を削ると一致置き場の上限に近づく早めの parse が増え、作成が遅くなる）。
@@ -550,7 +593,7 @@ pub enum MixChoice {
     AllPlain,
     /// すべての frame を 16bit literal 確率（method 3）で格納する（revision 16 だけ。他の revision は拒否する）。
     AllFine,
-    /// すべての frame を行の文脈（method 4）で格納する（revision 18 だけ。他の revision は拒否する）。
+    /// すべての frame を行の文脈（method 4）で格納する。
     AllLine,
 }
 
@@ -598,16 +641,23 @@ fn emit_frame16(
     let raw = &data[from..(from + layout.segment).min(data.len())];
     let fine = out.fine.ok_or("LLZ1BLK missing the 16bit body")?;
     let mix = out.mix.ok_or("LLZ1BLK missing the mixed body")?;
+    let prefix = raw_prefix(&out.raw, raw);
+    if prefix.len() >= raw.len() {
+        return sink(&frame(METHOD_STORED, raw, raw, layout.frame_rev));
+    }
+    let extra = prefix.len();
     let (p1, p3, m) = (
-        effective_len(out.plain.len(), raw.len()),
-        effective_len(fine.len(), raw.len()),
-        effective_len(mix.len(), raw.len()),
+        effective_len(extra + out.plain.len(), raw.len()),
+        effective_len(extra + fine.len(), raw.len()),
+        effective_len(extra + mix.len(), raw.len()),
     );
     #[cfg(test)]
     TEST_WAVE_LITERALS.with(|v| v.borrow_mut().push((out.literals as u64, raw.len() as u64)));
     let method = pick_method16(choice, raw.len(), p1, p3, m, out.literals);
-    // method 4 の候補の実効長（revision 18 だけ）。
-    let p4 = out.line.as_ref().map(|b| effective_len(b.len(), raw.len()));
+    let p4 = out
+        .line
+        .as_ref()
+        .map(|b| effective_len(extra + b.len(), raw.len()));
     // revision 17 の規則で選んだ method の実効長 S17。
     let s17_len = match method {
         METHOD_LZ_MIX => m,
@@ -633,7 +683,7 @@ fn emit_frame16(
             _ => (method, out.plain),
         }
     };
-    let method = if (5..raw.len()).contains(&body.len()) {
+    let method = if (5..raw.len()).contains(&(extra + body.len())) {
         method
     } else {
         METHOD_STORED
@@ -645,17 +695,36 @@ fn emit_frame16(
         let p4 = p4.map_or_else(String::new, |p| p.to_string());
         let _ = writeln!(
             file,
-            "frame={k} raw={} lits={} p1={p1} p3={p3} m={m} method={method} s17={s17} p4={}",
+            "frame={k} raw={} chunks={} lits={} p1={p1} p3={p3} m={m} method={method} s17={s17} p4={}",
             raw.len(),
+            out.raw.count(),
             out.literals,
             p4
         );
     }
     if method == METHOD_STORED {
         sink(&frame(METHOD_STORED, raw, raw, layout.frame_rev))
-    } else {
+    } else if prefix.is_empty() {
         sink(&frame(method, raw, &body, layout.frame_rev))
+    } else {
+        let mut payload = prefix;
+        payload.extend_from_slice(&body);
+        sink(&frame_with_flag(method, 1, raw, &payload, layout.frame_rev))
     }
+}
+
+fn raw_prefix(table: &codec::RawTable, raw: &[u8]) -> Vec<u8> {
+    if table.is_empty() {
+        return Vec::new();
+    }
+    let mut prefix = Vec::with_capacity(codec::RAW_TABLE_BYTES + table.count() * codec::RAW_CHUNK);
+    prefix.extend_from_slice(&table.0);
+    for (i, chunk) in raw.chunks(codec::RAW_CHUNK).enumerate() {
+        if table.contains(i) {
+            prefix.extend_from_slice(chunk);
+        }
+    }
+    prefix
 }
 
 /// frame に入る body の「実効長」：LZ の body として格納できる長さ（5 以上、生データ長未満）ならその長さ、
@@ -838,7 +907,14 @@ fn encode_blocks_choice(
 ) -> Result<par::Stats, String> {
     if !matches!(
         layout,
-        LAYOUT_12 | LAYOUT_13 | LAYOUT_14 | LAYOUT_15 | LAYOUT_16 | LAYOUT_17 | LAYOUT_18
+        LAYOUT_12
+            | LAYOUT_13
+            | LAYOUT_14
+            | LAYOUT_15
+            | LAYOUT_16
+            | LAYOUT_17
+            | LAYOUT_18
+            | LAYOUT_19
     ) {
         return Err("LLZ1BLK unknown layout".into());
     }
@@ -869,6 +945,7 @@ fn encode_blocks_choice(
         } else {
             codec::Coding::Single
         },
+        raw: layout.raw,
     };
     let mut emitted = 0usize;
     // wave の最初の segment を、次の segment（または最後）が来るまで保留する（混合の選択は wave 単位）。
@@ -889,7 +966,7 @@ fn encode_blocks_choice(
             };
         }
         if layout.fine {
-            // revision 16〜18（frame revision 5〜7）は frame ごとに独立に method を選ぶので wave で保留しない。
+            // frame ごとに独立に method を選ぶので wave で保留しない。
             return emit_frame16(data, layout, choice, k, out, &mut log, sink);
         }
         held.push((k, out));
@@ -961,6 +1038,7 @@ mod tests {
             5 => LAYOUT_16,
             6 => LAYOUT_17,
             7 => LAYOUT_18,
+            8 => LAYOUT_19,
             _ => LAYOUT_15,
         }
     }
@@ -1166,7 +1244,8 @@ mod tests {
         assert_eq!(layout_for(16), Some(LAYOUT_16));
         assert_eq!(layout_for(17), Some(LAYOUT_17));
         assert_eq!(layout_for(18), Some(LAYOUT_18));
-        assert_eq!(layout_for(19), None);
+        assert_eq!(layout_for(19), Some(LAYOUT_19));
+        assert_eq!(layout_for(20), None);
 
         let data = jittered((1 << 20) + 5000);
         let rev1 = encode_blocks(&data, 1, lay(FRAME_REV_1)).unwrap();
@@ -1777,6 +1856,7 @@ mod tests {
             near: true,
             wide: false,
             coding: codec::Coding::Single,
+            raw: false,
         };
         let mut out = Vec::new();
         let stats = par::encode_bodies(data, &settings, plan, threads, &mut |k, b| {
@@ -1825,6 +1905,7 @@ mod tests {
             near: true,
             wide: true,
             coding,
+            raw: false,
         };
         let mut out = Vec::new();
         let stats = par::encode_bodies(data, &settings, plan, threads, &mut |k, b| {
@@ -1875,6 +1956,7 @@ mod tests {
                 near: true,
                 wide: true,
                 coding: codec::Coding::Quad,
+                raw: false,
             };
             let mut lines: Vec<Vec<u8>> = Vec::new();
             let mut others = Vec::new();
@@ -2360,7 +2442,8 @@ mod tests {
         assert_eq!(layout_for(16), Some(LAYOUT_16));
         assert_eq!(layout_for(17), Some(LAYOUT_17));
         assert_eq!(layout_for(18), Some(LAYOUT_18));
-        assert_eq!(layout_for(19), None);
+        assert_eq!(layout_for(19), Some(LAYOUT_19));
+        assert_eq!(layout_for(20), None);
         let (l15, l16) = (LAYOUT_15, LAYOUT_16);
         assert_eq!(l16.segment, l15.segment);
         assert!(l16.near && l16.mix && l16.fine && !l15.fine);
@@ -2793,7 +2876,8 @@ mod tests {
     fn llz_rev17_format_boundaries() {
         assert_eq!(layout_for(17), Some(LAYOUT_17));
         assert_eq!(layout_for(18), Some(LAYOUT_18));
-        assert_eq!(layout_for(19), None);
+        assert_eq!(layout_for(19), Some(LAYOUT_19));
+        assert_eq!(layout_for(20), None);
         let (l16, l17) = (LAYOUT_16, LAYOUT_17);
         assert_eq!(l17.segment, l16.segment);
         assert!(l17.near && l17.mix && l17.fine);
@@ -3052,7 +3136,8 @@ mod tests {
     #[test]
     fn llz_rev18_format_boundaries() {
         assert_eq!(layout_for(18), Some(LAYOUT_18));
-        assert_eq!(layout_for(19), None);
+        assert_eq!(layout_for(19), Some(LAYOUT_19));
+        assert_eq!(layout_for(20), None);
         let (l17, l18) = (LAYOUT_17, LAYOUT_18);
         assert_eq!(
             (l17.segment, l17.window, l17.near, l17.mix, l17.fine),
@@ -3356,5 +3441,271 @@ mod tests {
         assert_eq!(pool_budget_for(LAYOUT_18, (512 * MIB) as usize), 640 * MIB);
         const { assert!(CREATE_MEMORY_BYTES_LINE == CREATE_MEMORY_BYTES_FAR) };
         const { assert!(CREATE_MEMORY_BYTES_LINE <= 2032 << 20) };
+    }
+
+    fn noise(len: usize, mut seed: u64) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn mixed_with_noise() -> Vec<u8> {
+        let mut data = line_text((9 << 20) + 12_345);
+        let blob = noise(700_001, 0x1234_5678_9abc_def1);
+        data[1_000_003..1_000_003 + blob.len()].copy_from_slice(&blob);
+        data[4_194_304..4_194_304 + blob.len()].copy_from_slice(&noise(blob.len(), 77));
+        data[8_500_000..8_500_000 + blob.len()].copy_from_slice(&blob);
+        let tail = data.len() - 300_000;
+        data[tail..].copy_from_slice(&noise(300_000, 99));
+        data
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+    fn llz_rev19_raw_chunks_round_trip() {
+        let data = mixed_with_noise();
+        let frames = encode_blocks(&data, 1, LAYOUT_19).unwrap();
+        assert!(frames.iter().any(|f| f[11] == 1));
+        for threads in [4usize, 16] {
+            assert!(encode_blocks(&data, threads, LAYOUT_19).unwrap() == frames);
+        }
+        assert!(decode_all(&frames, data.len(), FRAME_REV_8).unwrap() == data);
+        for choice in [
+            MixChoice::AllPlain,
+            MixChoice::AllMix,
+            MixChoice::AllFine,
+            MixChoice::AllLine,
+        ] {
+            let frames = encode_choice(&data, 4, LAYOUT_19, choice).unwrap();
+            assert!(frames.iter().any(|f| f[11] != 0));
+            assert!(decode_all(&frames, data.len(), FRAME_REV_8).unwrap() == data);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+    fn llz_rev19_without_raw_chunks_matches_rev18() {
+        let data = line_text((9 << 20) + 12_345);
+        let f18 = encode_blocks(&data, 4, LAYOUT_18).unwrap();
+        let f19 = encode_blocks(&data, 4, LAYOUT_19).unwrap();
+        assert_eq!(f18.len(), f19.len());
+        for (a, b) in f18.iter().zip(&f19) {
+            assert_eq!(a[10..24], b[10..24]);
+            assert!(a[HEADER..] == b[HEADER..]);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+    fn llz_rev19_rejects_malformed_raw_chunks() {
+        let data = mixed_with_noise();
+        let frames = encode_blocks(&data, 4, LAYOUT_19).unwrap();
+        let size = LAYOUT_19.segment;
+        let good = frames[0].clone();
+        assert_eq!(good[11], 1);
+        let rejected = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut f = good.clone();
+            edit(&mut f);
+            let len = (f.len() - HEADER) as u32;
+            f[16..20].copy_from_slice(&len.to_le_bytes());
+            reseal(&mut f);
+            assert!(validate_frame(&f, size, LAYOUT_19).is_err());
+        };
+        let table = HEADER..HEADER + codec::RAW_TABLE_BYTES;
+        for flag in [2u8, 255] {
+            rejected(&|f| f[11] = flag);
+        }
+        rejected(&|f| f[10] = METHOD_STORED);
+        rejected(&|f| f[table.clone()].fill(0));
+        rejected(&|f| f[table.clone()].fill(0xFF));
+        rejected(&|f| f.truncate(table.end - 1));
+        let count = codec::RawTable(good[table.clone()].try_into().unwrap()).count();
+        rejected(&|f| f.truncate(table.end + count * codec::RAW_CHUNK + 4));
+        let mut as18 = good.clone();
+        as18[8] = FRAME_REV_7 as u8;
+        reseal(&mut as18);
+        assert!(validate_frame(&as18, size, LAYOUT_18).is_err());
+        let last = frames.len() - 1;
+        let expected = data.len() - last * size;
+        assert_ne!(expected % codec::RAW_CHUNK, 0);
+        assert_eq!(frames[last][11], 1);
+        for beyond in [expected / codec::RAW_CHUNK, codec::RAW_TABLE_BYTES * 8 - 1] {
+            let mut f = frames[last].clone();
+            f[HEADER + beyond / 8] |= 1 << (beyond % 8);
+            reseal(&mut f);
+            assert!(validate_frame(&f, expected, LAYOUT_19).is_err());
+        }
+        for at in (HEADER..good.len()).step_by(good.len() / 97) {
+            let mut f = good.clone();
+            f[at] ^= 0x55;
+            reseal(&mut f);
+            assert!(decode_frame(&f, size, 0, &[], 0, LAYOUT_19).is_err());
+        }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+    fn llz_rev19_all_noise_is_stored() {
+        let data = noise(9 << 20, 5);
+        let frames = encode_blocks(&data, 4, LAYOUT_19).unwrap();
+        assert!(frames.iter().all(|f| f[10] == METHOD_STORED && f[11] == 0));
+        assert!(decode_all(&frames, data.len(), FRAME_REV_8).unwrap() == data);
+    }
+
+    #[test]
+    fn llz_rev19_format_boundaries() {
+        assert_eq!(
+            LAYOUT_19,
+            Layout {
+                frame_rev: 8,
+                raw: true,
+                ..LAYOUT_18
+            }
+        );
+        assert_eq!(
+            codec::RAW_TABLE_BYTES * 8 * codec::RAW_CHUNK,
+            LAYOUT_19.segment
+        );
+        let raw = noise(1000, 3);
+        let stored = frame(METHOD_STORED, &raw, &raw, FRAME_REV_8);
+        assert!(validate_frame(&stored, 1000, LAYOUT_19).is_ok());
+        for layout in [LAYOUT_16, LAYOUT_17, LAYOUT_18] {
+            assert!(validate_frame(&stored, 1000, layout).is_err());
+        }
+        let flagged = frame_with_flag(METHOD_LZ, 1, &raw, &[0u8; 64], FRAME_REV_8);
+        assert!(validate_frame(&flagged, 1000, LAYOUT_19).is_err());
+    }
+
+    fn encode_raw_pattern(data: &[u8]) -> Vec<u8> {
+        let frames = encode_blocks(data, 1, LAYOUT_19).unwrap();
+        assert_eq!(frames.len(), 1);
+        let got = decode_frame(&frames[0], data.len(), 0, &[], 0, LAYOUT_19).unwrap();
+        assert!(got == data);
+        frames[0].clone()
+    }
+
+    #[test]
+    fn llz_rev19_raw_chunks_at_every_edge() {
+        const K: usize = codec::RAW_CHUNK;
+        let text = line_text(8 * K);
+        for (pattern, tail) in [
+            (&[true, false][..], 0),
+            (&[false, true], 0),
+            (&[false, true], 1),
+            (&[true, false, true, true, false], 777),
+            (&[true, true], 5000),
+            (&[false, true, false], K - 1),
+        ] {
+            let mut data = Vec::new();
+            for (i, &is_noise) in pattern.iter().enumerate() {
+                if is_noise {
+                    data.extend(noise(K, 1000 + i as u64));
+                } else {
+                    data.extend_from_slice(&text[i * K..(i + 1) * K]);
+                }
+            }
+            data.extend_from_slice(&text[..tail]);
+            let f = encode_raw_pattern(&data);
+            assert_eq!(f[11], 1, "{pattern:?} {tail}");
+            for (i, &is_noise) in pattern.iter().enumerate() {
+                assert_eq!(f[HEADER + i / 8] >> (i % 8) & 1 == 1, is_noise, "{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn llz_rev19_matches_read_raw_chunks() {
+        const K: usize = codec::RAW_CHUNK;
+        let blob = noise(K, 42);
+        let mut data = blob.clone();
+        data.extend(std::iter::repeat_n(b'a', K));
+        data.extend(noise(K, 43));
+        data.extend(std::iter::repeat_n(b'a', K));
+        data.extend_from_slice(&blob);
+        let f = encode_raw_pattern(&data);
+        assert_eq!(f[11], 1);
+        assert_eq!(f[HEADER], 0b0000_0101);
+        assert!(f.len() < HEADER + 32 + 2 * K + 2000);
+    }
+
+    #[test]
+    fn llz_rev19_rejects_a_match_across_a_run_end() {
+        const K: usize = codec::RAW_CHUNK;
+        let data = vec![b'a'; 5 * K];
+        let whole = encode_blocks(&data, 1, LAYOUT_18).unwrap();
+        let mut table = codec::RawTable::EMPTY;
+        table.insert(4);
+        let mut payload = raw_prefix(&table, &data);
+        payload.extend_from_slice(&whole[0][HEADER..]);
+        let f = frame_with_flag(whole[0][10], 1, &data, &payload, FRAME_REV_8);
+        assert!(validate_frame(&f, data.len(), LAYOUT_19).is_ok());
+        let error = decode_frame(&f, data.len(), 0, &[], 0, LAYOUT_19).unwrap_err();
+        assert!(error.contains("match beyond block size"), "{error}");
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+    fn llz_rev19_crc_is_pinned() {
+        let data = mixed_with_noise();
+        for threads in [1usize, 4, 16] {
+            let joined = encode_blocks(&data, threads, LAYOUT_19).unwrap().concat();
+            assert_eq!(crc32(&joined), 0x68e2_e5f1, "t{threads}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+    fn llz_rev19_early_parses_do_not_change_raw_chunks() {
+        let mut data = line_text((1 << 20) + 4321);
+        data[100_000..300_000].copy_from_slice(&noise(200_000, 11));
+        data[700_000..900_000].copy_from_slice(&noise(200_000, 12));
+        let settings = codec::Settings {
+            window: 1 << 20,
+            cut: CUT,
+            nice: NICE,
+            segment: 128 << 10,
+            wave: WAVE,
+            near: true,
+            wide: true,
+            coding: codec::Coding::Quad,
+            raw: true,
+        };
+        let encode = |budget: usize, threads: usize| {
+            let plan = par::Plan {
+                find_unit: 16 << 10,
+                batch: 4,
+                pool_budget: budget,
+                chunk_matches: 1024,
+            };
+            let mut bodies = Vec::new();
+            let stats = par::encode_bodies(&data, &settings, &plan, threads, &mut |_, out| {
+                bodies.push((out.raw, out.plain, out.mix, out.fine, out.line));
+                Ok(())
+            })?;
+            Ok::<_, String>((bodies, stats.early_parses))
+        };
+        let (reference, none) = encode(usize::MAX, 4).unwrap();
+        assert_eq!(none, 0);
+        assert!(reference.iter().any(|b| !b.0.is_empty()));
+        let mut early = 0;
+        for threads in [1usize, 4] {
+            let growth = (16 << 10) * par::MAX_PAIRS * par::STORED_MATCH_BYTES
+                + threads * 1024 * par::STORED_MATCH_BYTES;
+            for step in 1..=12 {
+                match encode(growth + step * (192 << 10), threads) {
+                    Ok((got, count)) => {
+                        assert!(got == reference, "step {step} threads {threads}");
+                        early += count;
+                    }
+                    Err(e) => assert!(e.contains("memory budget"), "{e}"),
+                }
+            }
+        }
+        assert!(early > 0);
     }
 }

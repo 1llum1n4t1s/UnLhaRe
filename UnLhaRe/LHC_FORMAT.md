@@ -11,7 +11,7 @@ CPUだけで自己完結して復元できる。外部モデル・辞書・学�
 | offset | bytes | 内容 |
 | --- | ---: | --- |
 | 0 | 8 | ASCII `LHC1ARC` + NUL |
-| 8 | 1 | revision=1〜18（各revisionの規則は下の各節） |
+| 8 | 1 | revision=1〜19（各revisionの規則は下の各節） |
 | 9 | 3 | flags/reserved=0 |
 | 12 | 4 | block limit=1,048,576 |
 | 16 | 4 | entry count |
@@ -642,3 +642,41 @@ literal・pos_special・align・near_sel・near_sign・near_gap の符号は met
 - 展開（hdfs、4 thread の `lhc-extract`、他の負荷のない時間の中央値）：revision 17 の 314ms に対し 360ms（+14.6%）、1 thread の `lhc-test` は 632ms に対し 724ms（+14.6%）。method 4 を選ぶ frame の割合で変わる：bgl は 622→404ms（−35%。revision 17 が混合の method 2 で遅い入力）、dblp は 614→596ms（−3%）。いずれも method 4 を全 frame に固定した書庫での比較。原因は記号ごとの行の位置の更新で（hdfs の 1 thread で +57ms）、確率表の拡大は +20ms。
 - 実装の工夫（形式は変えない）：行の位置の更新を 16 byte 単位で分岐なしに行う（x86_64 は SSE2、ほかは 128bit 整数）、制御記号の確率を (`lc`, state) ごとに 32 byte に整列した 1 組に並べる、更新を各記号の経路で即時に行う。
 - 既知の制限：展開は hdfs で revision 17 比 +14.6%（目標 +3%、最低線 +10% には届かない）。ARM64 はネイティブの試験が CI で通っているが、速度は未測定（汎用の 128bit 整数版を使う。x86_64 では SSE2 版との一致を単体試験で確認）。
+
+## Archive revision 19：縮まない塊を無圧縮で持つ長距離LZ（実験候補）
+
+Rust `BlockStrategy::LongRangeRawTrial` / CLI `--strategy long-range-raw-trial` の明示指定だけがrevision 19を作る。segment（4MiB）・wave（2 segment）・窓（128MiB）・参照範囲・許可するentryの規則・method 0〜4 の記号の符号はrevision 18と同じで、frameの中の16KiBの塊を無圧縮で持てる点だけが違う。revision 12〜18 の出力と受理は変えない。
+
+| archive revision | LLZ1BLK frame revision | 許すmethod | offset 11 | 窓 | 作成の事前検査 |
+| ---: | ---: | --- | --- | ---: | ---: |
+| 18 | 7 | 0〜4 | 0 | 128MiB | 1920MiB |
+| 19 | 8 | 0〜4 | 0または1 | 128MiB | 1920MiB |
+
+- LLZ1BLKはframe revision 8だけを受理する。revision 18とrevision 19の取り違えは、archive revision と frame revision の不一致として拒否する。
+- offset 11 が 0 のframeのpayloadは、frame revision 7 の同じmethodと同じ。
+- offset 11 が 1 のframeのpayloadは、次の3つをこの順に並べる。
+  1. 塊の表32 byte。segmentの先頭から数えて i 番目の16KiBの塊が無圧縮なら、byte `i / 8` の bit `i % 8`（最下位がbit 0）が 1。
+  2. 無圧縮の塊の生データ（番号順、各16,384 byte）。
+  3. 残りの塊をmethod 1〜4 で符号化したbody。range符号は1本で、無圧縮の塊をまたいで続ける。
+
+### 無圧縮の塊をはさむ復号
+
+無圧縮でない塊が連続する部分を「範囲」と呼ぶ。最後の範囲はsegmentの終わりまでで、16KiBに満たない端数を含みうる。
+
+- 記号は範囲をまたがない。範囲の終わりを越える一致・repは拒否する。
+- 無圧縮の塊の直後に始まる範囲では、state を 0、method 4 の行の中の位置の文脈をsegmentの先頭の値に戻す。確率・混合の重み・rep距離は引き継ぐ。
+- literalの直前byteと一致byte、pos_state は、無圧縮の塊を含む実際の出力と位置から決める。
+- 無圧縮の塊も、後の一致の参照元にできる（参照範囲と窓の規則は同じ）。
+
+### 拒否する入力
+
+offset 11 が 2 以上、method 0 で offset 11 が 1、表がすべて 0、raw長の中に16KiB全部が入らない塊（端数の塊と範囲外）のbitが 1、無圧縮の塊だけでraw長に達する、payloadが `32 + 塊の数 × 16384 + 5` より短い。payloadがraw長未満であることは、offset 11 によらず必要。
+
+### 作成（encoder の選び方、形式の規則ではない）
+
+- revision 18 と同じparseでsegmentを1回符号化し、塊ごとに method 1〜4 の各bodyが出したbyte数を数える（記号は開始位置の塊に数える）。どのbodyでも `byte数 × 100 ≥ 98 × 16384` の塊を無圧縮にする。端数の塊は対象にしない。
+- 無圧縮の塊がなければ1回目のbodyをそのまま使う。このframeのmethodとpayloadはrevision 18と同じになる。
+- あれば、残りの範囲だけをもう一度parseする。一致の探索はやり直さず、見つけてある一致を範囲の終わりで切る。
+- methodは、表と生データを足した長さにrevision 18の規則を当てて選ぶ。足した長さがraw長以上なら method 0 にする。
+- 無圧縮にした塊が失うのは1つにつき約2%までで、revision 18より大きくなるframeがありうる。
+- 作成の見積もりはrevision 18と同じ（`LONG_RANGE_RAW_CREATE_MEMORY_BYTES` は 1920MiB）。

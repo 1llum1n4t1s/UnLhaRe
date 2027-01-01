@@ -910,6 +910,7 @@ mod tests {
             near: true,
             wide: true,
             coding: Coding::Single,
+            raw: false,
         };
         let plan = Plan {
             find_unit: 16 << 10,

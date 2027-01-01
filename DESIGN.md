@@ -16,10 +16,10 @@
 独自高圧縮形式LHCは `src/lhc/` にLHAの経路と独立して統合し、製品からexperimentsへのpath依存を持たない。既定はrevision 1（MDL）で、他のrevisionは明示指定の開発用候補であり、7-Zip比の総合目標は未達。
 
 - [並列展開・作成パイプライン](docs/design/lhc-parallel-pipeline.md): worker数に依存しない書庫byteと、書庫順のCRC・公開。
-- [実験用 archive revision](docs/design/lhc-experimental-revisions.md): revision 2〜18の候補（LZ、KRS、G32、Delta16、PPMII、長距離LZ）とメモリ例外。
+- [実験用 archive revision](docs/design/lhc-experimental-revisions.md): revision 2〜19の候補（LZ、KRS、G32、Delta16、PPMII、長距離LZ）とメモリ例外。
   - [ブロック単位試行 revision](docs/design/lhc-block-trial-revisions.md): revision 2〜8のblock単位候補試行。
   - [PPMIIテキスト候補](docs/design/lhc-portfolio-ppm.md): revision 11の`LPM1BLK`。
-  - [長距離LZ](docs/design/lhc-long-range-lz.md): revision 12〜18の`LLZ1BLK`（18は行の中の位置の文脈を使うmethod 4）と大きなentryのメモリ例外。
+  - [長距離LZ](docs/design/lhc-long-range-lz.md): revision 12〜19の`LLZ1BLK`（18は行の中の位置の文脈を使うmethod 4、19は縮まない塊の無圧縮格納）と大きなentryのメモリ例外。
     - [literal混合と16bit確率](docs/design/lhc-literal-mixing.md): revision 15・16のliteral予測とmethodの選択。
     - [128MiB窓](docs/design/lhc-far-window.md): revision 17の参照距離の拡大と作成のメモリ計画。
 - [KCS1空間符号化encoder](docs/design/lhc-spatial-encoder.md): 有界Count/Literal記録とメモリ課金。
